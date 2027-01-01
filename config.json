@@ -1,0 +1,140 @@
+{
+  "_comment": "Konfigurasi Magic Survival Auto-Bot (HP Android via ADB + OpenCV). Semua koordinat memakai rasio 0.0 - 1.0 agar otomatis menyesuaikan resolusi layar HP.",
+  "adb": {
+    "adb_path": "adb",
+    "device_serial": "",
+    "wireless_address": "",
+    "capture_interval_sec": 0.15,
+    "command_timeout_sec": 5.0
+  },
+  "gameplay": {
+    "movement_mode": "hybrid",
+    "kiting_pattern": "circle",
+    "kiting_angular_speed_rad": 0.75,
+    "kiting_blend_weight": 0.35,
+    "player_center": [0.5, 0.5],
+    "joystick_anchor": [0.5, 0.84],
+    "joystick_radius_ratio": 0.14,
+    "swipe_duration_ms": 380,
+    "steering_smoothing": 0.45,
+    "danger_radius_ratio": 0.24,
+    "enemy_repulsion_weight": 2.4,
+    "orb_attraction_weight": 1.15,
+    "tap_jitter_px": 4
+  },
+  "vision": {
+    "hud_top_mask_ratio": 0.12,
+    "hud_bottom_mask_ratio": 0.06,
+    "player_mask_radius_ratio": 0.085,
+    "min_enemy_area_px": 120,
+    "max_enemy_area_px": 18000,
+    "enemy_brightness_delta": 26,
+    "min_orb_area_px": 14,
+    "max_orb_area_px": 900,
+    "orb_hsv_ranges": [
+      {
+        "name": "blue_mana",
+        "lower": [95, 110, 140],
+        "upper": [130, 255, 255],
+        "weight": 1.0
+      },
+      {
+        "name": "gold_mana_or_chest",
+        "lower": [18, 130, 160],
+        "upper": [36, 255, 255],
+        "weight": 1.8
+      },
+      {
+        "name": "pink_high_mana",
+        "lower": [140, 100, 150],
+        "upper": [172, 255, 255],
+        "weight": 1.6
+      },
+      {
+        "name": "green_rune_or_orb",
+        "lower": [45, 110, 140],
+        "upper": [85, 255, 255],
+        "weight": 1.4
+      }
+    ],
+    "card_border_threshold": 95,
+    "modal_dark_overlay_max_mean": 85
+  },
+  "build": {
+    "prefer_magic_combination": true,
+    "ocr_enabled": true,
+    "ocr_lang": "eng",
+    "fuzzy_match_cutoff": 0.58,
+    "fallback_card_index": 0,
+    "magic_priority": [
+      "Electric Zone",
+      "Spirit",
+      "Flash Shock",
+      "Blizzard",
+      "Tsunami",
+      "Satellite",
+      "Cyclone",
+      "Arcane Ray",
+      "Magic Bolt",
+      "Energy Bolt",
+      "Incineration",
+      "Frost Nova",
+      "Lava Zone",
+      "Intelligence",
+      "Fast Casting",
+      "Haste",
+      "Vitality",
+      "Explorer",
+      "Snipe",
+      "Concentration",
+      "Arcane Effuse"
+    ],
+    "artifact_priority": [
+      "Gaia",
+      "Titan's Power",
+      "Accelerator",
+      "List",
+      "Cube",
+      "Holy Chest",
+      "Reaper's Scythe",
+      "Merlin's Cloak",
+      "Magic Sword",
+      "Ouroboros",
+      "DNA",
+      "Uranium",
+      "Joker",
+      "Ballista",
+      "Executioner's Axe",
+      "Spiderweb",
+      "Clockwork",
+      "Force Field"
+    ],
+    "avoid_list": [
+      "Cloaking",
+      "Shield"
+    ]
+  },
+  "automation": {
+    "auto_pick_upgrade": true,
+    "auto_restart": true,
+    "post_tap_delay_sec": 0.65,
+    "save_debug_frames": false,
+    "debug_frame_dir": "debug_frames",
+    "debug_save_every_n_frames": 10,
+    "max_run_minutes": 0
+  },
+  "ui_regions": {
+    "upgrade_cards": [
+      [0.10, 0.24, 0.90, 0.41],
+      [0.10, 0.43, 0.90, 0.60],
+      [0.10, 0.62, 0.90, 0.79]
+    ],
+    "magic_combination_button": [0.76, 0.14],
+    "chest_confirm_button": [0.50, 0.84],
+    "game_over_confirm_button": [0.50, 0.84],
+    "main_menu_start_button": [0.50, 0.82],
+    "pause_resume_button": [0.50, 0.48],
+    "status_banner_region": [0.12, 0.08, 0.88, 0.22],
+    "game_over_region": [0.15, 0.15, 0.85, 0.36]
+  }
+}
