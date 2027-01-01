@@ -29,6 +29,8 @@ import com.mrtwentysecond.magicsurvivalbot.config.BotConfig
 import com.mrtwentysecond.magicsurvivalbot.config.NormRect
 import com.mrtwentysecond.magicsurvivalbot.core.GameState
 import com.mrtwentysecond.magicsurvivalbot.core.HeroStatAdvisor
+import com.mrtwentysecond.magicsurvivalbot.core.MapInfo
+import com.mrtwentysecond.magicsurvivalbot.core.MapProfile
 import com.mrtwentysecond.magicsurvivalbot.core.Navigator
 import com.mrtwentysecond.magicsurvivalbot.core.UltimatePlanner
 import com.mrtwentysecond.magicsurvivalbot.core.UpgradeSelector
@@ -75,6 +77,9 @@ class BotForegroundService : Service() {
     private var lastFreshFrameMs = 0L
     private var upgradesPicked = 0
     private var lastValidBitmap: Bitmap? = null
+    private var activeMap: MapInfo? = null
+    private var mapSwipeCount = 0
+    private var lastMapActionMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -111,6 +116,7 @@ class BotForegroundService : Service() {
 
         isServiceRunning = true
         lastFreshFrameMs = System.currentTimeMillis()
+        BotAccessibilityService.instance?.resetTelemetry()
 
         if (config.autoLaunchGame) {
             launchMagicSurvival()
@@ -150,7 +156,7 @@ class BotForegroundService : Service() {
         )
 
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MS AutoBot v1.2 Aktif (100% Offline)")
+            .setContentTitle("MS AutoBot v1.3 Aktif (100% Offline)")
             .setContentText("Ketuk ■ pada tombol melayang atau Hentikan untuk berhenti.")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
@@ -172,6 +178,8 @@ class BotForegroundService : Service() {
     private fun initComponents() {
         config = BotConfig.load(this)
         BotAccessibilityService.targetGamePackage = config.targetPackage
+        activeMap = MapProfile.findByKey(config.targetMap)
+        mapSwipeCount = 0
         vision = VisionEngine(config)
         navigator = Navigator(config)
         advisor = HeroStatAdvisor()
@@ -199,6 +207,11 @@ class BotForegroundService : Service() {
         if (!::vision.isInitialized) return
         config = BotConfig.load(this)
         BotAccessibilityService.targetGamePackage = config.targetPackage
+        val explicitMap = MapProfile.findByKey(config.targetMap)
+        if (explicitMap != null) {
+            activeMap = explicitMap
+        }
+        mapSwipeCount = 0
         vision.updateConfig(config)
         navigator.updateConfig(config)
         planner = UltimatePlanner(
@@ -251,6 +264,8 @@ class BotForegroundService : Service() {
                     overlay?.updateStatus("JEDA", "Ketuk ▶ untuk lanjut", false)
                 } else {
                     navigator.reset()
+                    mapSwipeCount = 0
+                    BotAccessibilityService.instance?.resetTelemetry()
                     lastFreshFrameMs = System.currentTimeMillis()
                     overlay?.updateStatus("AKTIF", ultimateTag(), true)
                 }
@@ -376,14 +391,18 @@ class BotForegroundService : Service() {
 
         var bannerText = ""
         var gameOverText = ""
-        if (frameCount % 22 == 1) {
-            bannerText = selector.readRegionText(bmp, NormRect(0.12f, 0.07f, 0.88f, 0.21f), timeoutMs = 550L)
+        if (frameCount % 20 == 1) {
+            bannerText = selector.readRegionText(bmp, NormRect(0.10f, 0.06f, 0.90f, 0.22f), timeoutMs = 550L)
             if (bannerText.isNotBlank()) {
-                gameOverText = selector.readRegionText(bmp, NormRect(0.14f, 0.14f, 0.86f, 0.36f), timeoutMs = 550L)
+                gameOverText = selector.readRegionText(bmp, NormRect(0.10f, 0.14f, 0.90f, 0.42f), timeoutMs = 550L)
             }
         }
 
-        val analysis = vision.analyze(bmp, bannerText, gameOverText)
+        val overlayBounds = overlay?.getBoundsNorm(screenW, screenH)
+        val analysis = vision.analyze(bmp, bannerText, gameOverText, overlayBounds)
+        if (analysis.detectedMap != null) {
+            activeMap = analysis.detectedMap
+        }
 
         when (analysis.state) {
             GameState.PLAYING -> {
@@ -398,9 +417,10 @@ class BotForegroundService : Service() {
                     adaptiveEnabled = config.adaptiveHeroStats
                 )
                 val lowHp = advisor.stats.hpRatio < 0.52f
+                val mapBoost = activeMap?.safetyMarginBoost ?: 1.0f
                 val decision = navigator.computeSteering(
                     analysis = analysis,
-                    safetyRadiusMultiplier = tactical.safetyRadiusMultiplier,
+                    safetyRadiusMultiplier = tactical.safetyRadiusMultiplier * mapBoost,
                     lowHpMode = lowHp
                 )
                 acc.steerJoystick(
@@ -417,22 +437,82 @@ class BotForegroundService : Service() {
                         decision.sweepingOrbs -> "AMBIL ORB"
                         else -> "AKTIF"
                     }
-                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size} ${acc.gestureStatusTag()}"
+                    val mapBiomeTag = if (activeMap != null) {
+                        "${activeMap!!.shortTag}:${analysis.activeBiome.shortTag}"
+                    } else {
+                        analysis.activeBiome.shortTag
+                    }
+                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size} $mapBiomeTag ${acc.gestureStatusTag()}"
                     overlay?.updateStatus(title, sub, true)
                 }
             }
 
             GameState.PAUSE_STATS -> {
-                // Read Hero stats from Pause / Status screen so HeroStatAdvisor adapts!
+                // Read Hero stats & current stage from Pause / Status screen so advisor adapts!
                 acc.releaseJoystick()
-                val fullStatsText = selector.readRegionText(bmp, NormRect(0.05f, 0.12f, 0.95f, 0.82f), timeoutMs = 950L)
+                val fullStatsText = selector.readRegionText(bmp, NormRect(0.05f, 0.10f, 0.95f, 0.82f), timeoutMs = 950L)
                 advisor.updateFromStatsOcr(fullStatsText)
+                MapProfile.detectMapFromText(fullStatsText)?.let { activeMap = it }
                 if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
                     planner.updateFromScreenText(fullStatsText)
                 }
                 val t = advisor.evaluateNeeds(config.upgradeStrategy, config.prioritizeCdrCritDmg, config.adaptiveHeroStats)
-                overlay?.updateStatus("STATS DIBACA", "Fokus: ${t.reasonTag}", false)
+                val mapNote = activeMap?.shortTag?.let { " | $it" } ?: ""
+                overlay?.updateStatus("STATS DIBACA", "Fokus: ${t.reasonTag}$mapNote", false)
                 delay(650L)
+            }
+
+            GameState.MAP_SELECT -> {
+                acc.releaseJoystick()
+                val mapScreenText = selector.readRegionText(bmp, NormRect(0.06f, 0.08f, 0.94f, 0.72f), timeoutMs = 850L)
+                val visibleMap = MapProfile.detectMapFromText(mapScreenText) ?: analysis.detectedMap
+                if (visibleMap != null) {
+                    activeMap = visibleMap
+                }
+
+                val desiredMap = MapProfile.findByKey(config.targetMap)
+                val now = System.currentTimeMillis()
+                if (desiredMap != null && config.autoSelectTargetMap) {
+                    if (visibleMap?.key == desiredMap.key) {
+                        mapSwipeCount = 0
+                        overlay?.updateStatus("MAP: ${desiredMap.shortTag}", "Ketuk Start (${desiredMap.displayName})", true)
+                        if (config.autoRestart && now - lastMapActionMs > 1200L) {
+                            lastMapActionMs = now
+                            acc.tapNorm(config.mainMenuStartButtonX, config.mainMenuStartButtonY, screenW, screenH)
+                        }
+                        delay(900L)
+                    } else if (now - lastMapActionMs > 1350L && mapSwipeCount < 14) {
+                        lastMapActionMs = now
+                        mapSwipeCount++
+                        val swipeRightToLeft = mapSwipeCount <= 7
+                        overlay?.updateStatus(
+                            "CARI ${desiredMap.shortTag}",
+                            "Terlihat: ${visibleMap?.displayName ?: "?"} ($mapSwipeCount/14)",
+                            true
+                        )
+                        if (swipeRightToLeft) {
+                            acc.swipeNorm(0.78f, 0.45f, 0.22f, 0.45f, screenW, screenH, 260L)
+                        } else {
+                            acc.swipeNorm(0.22f, 0.45f, 0.78f, 0.45f, screenW, screenH, 260L)
+                        }
+                        delay(900L)
+                    } else {
+                        overlay?.updateStatus(
+                            "PILIH MAP",
+                            "Geser ke ${desiredMap.displayName} lalu Mulai",
+                            true
+                        )
+                        delay(700L)
+                    }
+                } else {
+                    val label = visibleMap?.displayName ?: "Pilih Map"
+                    overlay?.updateStatus("MAP: ${visibleMap?.shortTag ?: "AUTO"}", "Terdeteksi: $label", true)
+                    if (config.autoRestart && visibleMap != null && now - lastMapActionMs > 1500L) {
+                        lastMapActionMs = now
+                        acc.tapNorm(config.mainMenuStartButtonX, config.mainMenuStartButtonY, screenW, screenH)
+                    }
+                    delay(850L)
+                }
             }
 
             GameState.LEVEL_UP, GameState.CHEST_OR_ARTIFACT -> {
@@ -490,9 +570,10 @@ class BotForegroundService : Service() {
 
             GameState.MAIN_MENU -> {
                 acc.releaseJoystick()
-                if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
-                    val menuText = selector.readRegionText(bmp, NormRect(0.06f, 0.10f, 0.94f, 0.78f), timeoutMs = 800L)
-                    if (menuText.isNotBlank()) {
+                val menuText = selector.readRegionText(bmp, NormRect(0.06f, 0.10f, 0.94f, 0.78f), timeoutMs = 800L)
+                if (menuText.isNotBlank()) {
+                    MapProfile.detectMapFromText(menuText)?.let { activeMap = it }
+                    if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
                         planner.updateFromScreenText(menuText)
                     }
                 }

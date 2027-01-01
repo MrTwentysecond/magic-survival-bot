@@ -16,6 +16,7 @@ enum class GameState {
     ULTIMATE_UNLOCK,
     GAME_OVER,
     MAIN_MENU,
+    MAP_SELECT,
     PAUSE_STATS
 }
 
@@ -38,15 +39,17 @@ data class FrameAnalysis(
     val bullets: List<DetectedCluster> = emptyList(),
     val orbs: List<DetectedCluster> = emptyList(),
     val heroHpRatio: Float? = null,
-    val combinationReady: Boolean = false
+    val combinationReady: Boolean = false,
+    val activeBiome: BiomeType = BiomeType.ASH_GREY,
+    val detectedMap: MapInfo? = null
 )
 
 /**
  * High-speed pure-Kotlin computer vision engine tuned directly against real
- * Magic Survival POCO F6 gameplay recordings:
- * - Detects red-cored enemies & red-adjacent dark swarms (no false positives on dark floors!)
- * - Detects fast white-core + crimson-halo enemy lasers/bullets & red AoE warning rings
- * - Detects blue, gold/orange, pink/magenta, and green healing/mana orbs
+ * Magic Survival POCO F6 gameplay recordings (including dynamic-biome Depths & Terra maps):
+ * - Masks out our own Floating Pill overlay so its dark box & red Stop button never cause false alerts
+ * - Estimates live median floor RGB & luminance every frame to stay accurate as Depths/Terra change biomes
+ * - Detects red-cored enemies, pure-black early enemies, crimson lasers/AoE rings, and mana/healing orbs
  * - Reads live Hero HP bar percentage right below the player sprite
  */
 class VisionEngine(private var config: BotConfig) {
@@ -60,7 +63,8 @@ class VisionEngine(private var config: BotConfig) {
     fun analyze(
         bitmap: Bitmap,
         bannerText: String = "",
-        gameOverText: String = ""
+        gameOverText: String = "",
+        overlayBounds: NormRect? = null
     ): FrameAnalysis {
         val w = bitmap.width
         val h = bitmap.height
@@ -73,7 +77,9 @@ class VisionEngine(private var config: BotConfig) {
         val px = config.playerCenterX * w
         val py = config.playerCenterY * h
 
-        val state = detectState(pixelBuffer, w, h, bannerText, gameOverText)
+        val combinedText = "$bannerText $gameOverText"
+        val detectedMap = MapProfile.detectMapFromText(combinedText)
+        val state = detectState(pixelBuffer, w, h, bannerText, gameOverText, detectedMap)
         if (state != GameState.PLAYING) {
             val comboReady = if (state == GameState.LEVEL_UP) {
                 isMagicCombinationReady(pixelBuffer, w, h)
@@ -86,12 +92,13 @@ class VisionEngine(private var config: BotConfig) {
                 height = h,
                 playerX = px,
                 playerY = py,
-                combinationReady = comboReady
+                combinationReady = comboReady,
+                detectedMap = detectedMap
             )
         }
 
         val hpRatio = readHeroHpBar(pixelBuffer, w, h)
-        val scan = scanPlayfield(pixelBuffer, w, h, px, py)
+        val scan = scanPlayfield(pixelBuffer, w, h, px, py, overlayBounds)
         return FrameAnalysis(
             state = GameState.PLAYING,
             width = w,
@@ -101,7 +108,9 @@ class VisionEngine(private var config: BotConfig) {
             enemies = scan.enemies,
             bullets = scan.bullets,
             orbs = scan.orbs,
-            heroHpRatio = hpRatio
+            heroHpRatio = hpRatio,
+            activeBiome = scan.biome,
+            detectedMap = detectedMap
         )
     }
 
@@ -165,7 +174,8 @@ class VisionEngine(private var config: BotConfig) {
         w: Int,
         h: Int,
         bannerText: String,
-        gameOverText: String
+        gameOverText: String,
+        detectedMap: MapInfo?
     ): GameState {
         val bannerUp = bannerText.uppercase()
         val goUp = gameOverText.uppercase()
@@ -184,6 +194,12 @@ class VisionEngine(private var config: BotConfig) {
         }
         if (listOf("LEVEL UP", "MAGIC COMBINATION", "COMBINATION", "CHOOSE", "SPECIAL").any { it in bannerUp }) {
             return GameState.LEVEL_UP
+        }
+        if (
+            detectedMap != null ||
+            listOf("SELECT AREA", "MAP", "STAGE", "CLEAR TIME", "BEST TIME", "HARD MODE").any { it in bannerUp || it in goUp }
+        ) {
+            return GameState.MAP_SELECT
         }
         if (listOf("START", "MAGIC SURVIVAL", "TEST SUBJECT", "CLASS").any { it in bannerUp || it in goUp }) {
             return GameState.MAIN_MENU
@@ -304,23 +320,112 @@ class VisionEngine(private var config: BotConfig) {
         return if (cnt > 0) sum / cnt else 0f
     }
 
+    private data class FloorProfile(
+        val bgR: Float,
+        val bgG: Float,
+        val bgB: Float,
+        val bgLuma: Float,
+        val biome: BiomeType
+    )
+
     private data class ScanResult(
         val enemies: List<DetectedCluster>,
         val bullets: List<DetectedCluster>,
-        val orbs: List<DetectedCluster>
+        val orbs: List<DetectedCluster>,
+        val biome: BiomeType
     )
+
+    private fun estimateFloorProfile(
+        pixels: IntArray,
+        w: Int,
+        topCut: Int,
+        bottomCut: Int,
+        px: Float,
+        py: Float,
+        playerMaskR2: Float,
+        ovX1: Int,
+        ovY1: Int,
+        ovX2: Int,
+        ovY2: Int
+    ): FloorProfile {
+        val rs = IntArray(400)
+        val gs = IntArray(400)
+        val bs = IntArray(400)
+        val ls = IntArray(400)
+        var n = 0
+        val stepY = max(12, (bottomCut - topCut) / 18)
+        val stepX = max(12, w / 16)
+
+        var y = topCut
+        while (y < bottomCut && n < rs.size) {
+            val dy = y - py
+            val dy2 = dy * dy
+            val rowOff = y * w
+            var x = 0
+            while (x < w && n < rs.size) {
+                val inOverlay = x in ovX1..ovX2 && y in ovY1..ovY2
+                if (!inOverlay) {
+                    val dx = x - px
+                    if (dx * dx + dy2 > playerMaskR2) {
+                        val c = pixels[rowOff + x]
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        rs[n] = r
+                        gs[n] = g
+                        bs[n] = b
+                        ls[n] = (0.299f * r + 0.587f * g + 0.114f * b).toInt()
+                        n++
+                    }
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+
+        if (n < 8) {
+            return FloorProfile(110f, 110f, 110f, 110f, BiomeType.ASH_GREY)
+        }
+        rs.sort(0, n)
+        gs.sort(0, n)
+        bs.sort(0, n)
+        ls.sort(0, n)
+        val mid = n / 2
+        val bgR = rs[mid].toFloat()
+        val bgG = gs[mid].toFloat()
+        val bgB = bs[mid].toFloat()
+        val bgLuma = ls[mid].toFloat()
+        val biome = MapProfile.classifyBiome(bgR, bgG, bgB, bgLuma)
+        return FloorProfile(bgR, bgG, bgB, bgLuma, biome)
+    }
 
     private fun scanPlayfield(
         pixels: IntArray,
         w: Int,
         h: Int,
         px: Float,
-        py: Float
+        py: Float,
+        overlayBounds: NormRect?
     ): ScanResult {
         val topCut = (h * config.hudTopMaskRatio).toInt()
         val bottomCut = (h * (1f - config.hudBottomMaskRatio)).toInt()
         val playerMaskR = min(w, h) * config.playerMaskRadiusRatio
         val playerMaskR2 = playerMaskR * playerMaskR
+
+        val ovX1 = if (overlayBounds != null) (overlayBounds.x1 * w).toInt() else -1
+        val ovY1 = if (overlayBounds != null) (overlayBounds.y1 * h).toInt() else -1
+        val ovX2 = if (overlayBounds != null) (overlayBounds.x2 * w).toInt() else -1
+        val ovY2 = if (overlayBounds != null) (overlayBounds.y2 * h).toInt() else -1
+
+        // Dynamic per-frame floor profile for Depths & Terra shifting biomes!
+        val floor = estimateFloorProfile(
+            pixels, w, topCut, bottomCut, px, py, playerMaskR2, ovX1, ovY1, ovX2, ovY2
+        )
+        val bgR = floor.bgR
+        val bgG = floor.bgG
+        val bgB = floor.bgB
+        val bgLuma = floor.bgLuma
+        val bgRedBias = max(0f, bgR - bgG)
 
         val gridCols = 18
         val gridRows = max(24, (gridCols * h) / max(1, w))
@@ -355,8 +460,10 @@ class VisionEngine(private var config: BotConfig) {
             val rowOffset = y * w
             val gy = min(gridRows - 1, (y * invH).toInt())
             val gridRowOffset = gy * gridCols
+            val inOverlayY = y in ovY1..ovY2
 
             for (x in 0 until w step step) {
+                if (inOverlayY && x in ovX1..ovX2) continue
                 val dx = x - px
                 if (dx * dx + dy2 <= playerMaskR2) continue
 
@@ -365,7 +472,8 @@ class VisionEngine(private var config: BotConfig) {
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                totalLumaSum += (0.299 * r + 0.587 * g + 0.114 * b)
+                val pixelLuma = 0.299f * r + 0.587f * g + 0.114f * b
+                totalLumaSum += pixelLuma
 
                 val maxC = max(r, max(g, b))
                 val minC = min(r, min(g, b))
@@ -384,16 +492,16 @@ class VisionEngine(private var config: BotConfig) {
                     }
                 }
 
-                // 2. Mana Orbs & Runes (Blue, Gold/Orange, Pink/Magenta, Green Healing)
-                if (maxC >= 150 && delta >= 65) {
-                    if (b >= 180 && b - r >= 65 && g >= 115) {
+                // 2. Mana Orbs & Runes (biome-adaptive luminance & channel excess above shifting floor!)
+                if (maxC >= 150 && delta >= 65 && pixelLuma >= bgLuma + 18f) {
+                    if (b >= 180 && b - r >= 65 && g >= 115 && (b - bgB) >= 40f) {
                         orbHits[idx]++
                         orbWeightSum[idx] += 1.2f
                         orbSumX[idx] += x.toFloat()
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    if (r >= 195 && g >= 135 && b <= 95 && r - b >= 110) {
+                    if (r >= 195 && g >= 135 && b <= 95 && r - b >= 110 && (r - bgR) >= 40f) {
                         orbHits[idx]++
                         orbWeightSum[idx] += 2.2f
                         orbSumX[idx] += x.toFloat()
@@ -407,7 +515,7 @@ class VisionEngine(private var config: BotConfig) {
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    if (g >= 175 && g - r >= 55 && g - b >= 55) {
+                    if (g >= 175 && g - r >= 55 && g - b >= 55 && (g - bgG) >= 40f) {
                         orbHits[idx]++
                         orbHealHits[idx]++
                         orbWeightSum[idx] += 1.8f
@@ -417,20 +525,22 @@ class VisionEngine(private var config: BotConfig) {
                     }
                 }
 
-                // 3. Vivid Red / Crimson enemy core or expanding red warning ring
-                if (r >= 150 && r - g >= 75 && r - b >= 75 && g <= 95 && b <= 105) {
+                // 3. Vivid Red / Crimson enemy core or expanding red warning ring (adaptive vs red floor!)
+                if (r >= 150 && r - g >= 75 && r - b >= 75 && g <= 95 && b <= 105 && ((r - g) - bgRedBias) >= 45f) {
                     redHits[idx]++
                     enemySumX[idx] += x.toFloat()
                     enemySumY[idx] += y.toFloat()
                     continue
                 }
 
-                // 4. Jet-black enemy body silhouette (early-game black blobs + late-game swarms)
+                // 4. Jet-black enemy body silhouette (contrast-checked against current biome floor!)
                 if (maxC <= 26 && delta <= 18) {
                     totalVeryDark++
-                    darkHits[idx]++
-                    enemySumX[idx] += x.toFloat()
-                    enemySumY[idx] += y.toFloat()
+                    if (bgLuma - pixelLuma >= 28f || bgLuma < 44f) {
+                        darkHits[idx]++
+                        enemySumX[idx] += x.toFloat()
+                        enemySumY[idx] += y.toFloat()
+                    }
                 }
             }
         }
@@ -439,10 +549,10 @@ class VisionEngine(private var config: BotConfig) {
         val darkFrac = if (totalSampled > 0) totalVeryDark.toFloat() / totalSampled.toFloat() else 1f
         // Guard against full-black transition/loading screens (prevents E:716!)
         if (darkFrac > 0.45f || meanLuma < 24f) {
-            return ScanResult(emptyList(), emptyList(), emptyList())
+            return ScanResult(emptyList(), emptyList(), emptyList(), floor.biome)
         }
 
-        val allowPureBlackEnemies = meanLuma >= 42f
+        val allowPureBlackEnemies = bgLuma >= 42f
         val enemies = ArrayList<DetectedCluster>(32)
         val bullets = ArrayList<DetectedCluster>(24)
         val orbs = ArrayList<DetectedCluster>(32)
@@ -493,7 +603,7 @@ class VisionEngine(private var config: BotConfig) {
             }
         }
 
-        return ScanResult(enemies, bullets, orbs)
+        return ScanResult(enemies, bullets, orbs, floor.biome)
     }
 
     private fun hasCrimsonNeighbor(pixels: IntArray, w: Int, h: Int, x: Int, y: Int): Boolean {

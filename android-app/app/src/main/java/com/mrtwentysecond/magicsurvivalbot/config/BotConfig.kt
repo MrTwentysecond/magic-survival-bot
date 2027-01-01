@@ -13,6 +13,8 @@ data class NormRect(
 
 data class BotConfig(
     val targetPackage: String = "com.vkslrzm.Zombie",
+    val targetMap: String = "auto", // auto | depths | terra | terra_hard | artificial_ecosystem | other
+    val autoSelectTargetMap: Boolean = true,
     val autoLaunchGame: Boolean = true,
     val pauseOutsideGame: Boolean = true,
     val movementMode: String = "hybrid", // hybrid | cv_only | kiting_only
@@ -26,8 +28,8 @@ data class BotConfig(
     val playerCenterX: Float = 0.50f,
     val playerCenterY: Float = 0.50f,
     val joystickAnchorX: Float = 0.50f,
-    val joystickAnchorY: Float = 0.74f,
-    val joystickRadiusRatio: Float = 0.16f,
+    val joystickAnchorY: Float = 0.835f,
+    val joystickRadiusRatio: Float = 0.145f,
     val steeringSmoothing: Float = 0.72f,
     val dangerRadiusRatio: Float = 0.27f,
     val enemyRepulsionWeight: Float = 3.2f,
@@ -66,7 +68,10 @@ data class BotConfig(
 ) {
     fun toJsonString(): String {
         val root = JSONObject()
+        root.put("config_version", CURRENT_CONFIG_VERSION)
         root.put("target_package", targetPackage)
+        root.put("target_map", targetMap)
+        root.put("auto_select_target_map", autoSelectTargetMap)
         root.put("auto_launch_game", autoLaunchGame)
         root.put("pause_outside_game", pauseOutsideGame)
         root.put("movement_mode", movementMode)
@@ -107,6 +112,7 @@ data class BotConfig(
     companion object {
         private const val PREFS_NAME = "ms_autobot_prefs"
         private const val KEY_CONFIG_JSON = "config_json"
+        const val CURRENT_CONFIG_VERSION = 3
 
         // Prioritizes Cooldown Reduction (Fast Casting), CRIT Rate (Snipe), Damage (Intelligence) + top skills
         val DEFAULT_MAGIC_PRIORITY = listOf(
@@ -134,11 +140,37 @@ data class BotConfig(
             NormRect(0.10f, 0.62f, 0.90f, 0.79f)
         )
 
+        fun migrateJoystickDefaults(
+            savedVersion: Int,
+            rawAnchorY: Float,
+            rawRadiusRatio: Float
+        ): Pair<Float, Float> {
+            val def = BotConfig()
+            val migratedAnchorY = if (savedVersion < CURRENT_CONFIG_VERSION && rawAnchorY in 0.72f..0.76f) {
+                def.joystickAnchorY
+            } else {
+                rawAnchorY
+            }
+            val migratedRadius = if (savedVersion < CURRENT_CONFIG_VERSION && rawRadiusRatio in 0.155f..0.165f) {
+                def.joystickRadiusRatio
+            } else {
+                rawRadiusRatio
+            }
+            return migratedAnchorY to migratedRadius
+        }
+
         fun fromJsonString(jsonStr: String): BotConfig {
             val root = JSONObject(jsonStr)
             val def = BotConfig()
+            val savedVer = root.optInt("config_version", 1)
+            val rawAnchorY = root.optDouble("joystick_anchor_y", def.joystickAnchorY.toDouble()).toFloat()
+            val rawRadius = root.optDouble("joystick_radius_ratio", def.joystickRadiusRatio.toDouble()).toFloat()
+            val (migratedAnchorY, migratedRadius) = migrateJoystickDefaults(savedVer, rawAnchorY, rawRadius)
+
             return BotConfig(
                 targetPackage = root.optString("target_package", def.targetPackage),
+                targetMap = root.optString("target_map", def.targetMap),
+                autoSelectTargetMap = root.optBoolean("auto_select_target_map", def.autoSelectTargetMap),
                 autoLaunchGame = root.optBoolean("auto_launch_game", def.autoLaunchGame),
                 pauseOutsideGame = root.optBoolean("pause_outside_game", def.pauseOutsideGame),
                 movementMode = root.optString("movement_mode", def.movementMode),
@@ -150,8 +182,8 @@ data class BotConfig(
                 kitingAngularSpeed = root.optDouble("kiting_angular_speed", def.kitingAngularSpeed.toDouble()).toFloat(),
                 kitingBlendWeight = root.optDouble("kiting_blend_weight", def.kitingBlendWeight.toDouble()).toFloat(),
                 joystickAnchorX = root.optDouble("joystick_anchor_x", def.joystickAnchorX.toDouble()).toFloat(),
-                joystickAnchorY = root.optDouble("joystick_anchor_y", def.joystickAnchorY.toDouble()).toFloat(),
-                joystickRadiusRatio = root.optDouble("joystick_radius_ratio", def.joystickRadiusRatio.toDouble()).toFloat(),
+                joystickAnchorY = migratedAnchorY,
+                joystickRadiusRatio = migratedRadius,
                 steeringSmoothing = root.optDouble("steering_smoothing", def.steeringSmoothing.toDouble()).toFloat(),
                 dangerRadiusRatio = root.optDouble("danger_radius_ratio", def.dangerRadiusRatio.toDouble()).toFloat(),
                 enemyRepulsionWeight = root.optDouble("enemy_repulsion_weight", def.enemyRepulsionWeight.toDouble()).toFloat(),

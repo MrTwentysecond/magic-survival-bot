@@ -163,4 +163,65 @@ class BotCoreTest {
         assertTrue(sweep.sweepingOrbs)
         assertTrue(sin(sweep.angleRad) < -0.8f)
     }
+
+    @Test
+    fun mapProfileDetectsDepthsAndTerraAndClassifiesShiftingBiomes() {
+        val depths = com.mrtwentysecond.magicsurvivalbot.core.MapProfile.detectMapFromText("SELECT AREA: DEPTHS | CLEAR TIME 25:00")
+        assertNotNull(depths)
+        assertEquals("depths", depths!!.key)
+        assertTrue(depths.isDynamicBiome)
+        assertTrue(depths.safetyMarginBoost >= 1.10f)
+
+        val terra = com.mrtwentysecond.magicsurvivalbot.core.MapProfile.detectMapFromText("AREA TERRA - RECORD 37:30")
+        assertNotNull(terra)
+        assertEquals("terra", terra!!.key)
+        assertTrue(terra.isDynamicBiome)
+
+        val terraHard = com.mrtwentysecond.magicsurvivalbot.core.MapProfile.detectMapFromText("TERRA (HARD) MODE")
+        assertNotNull(terraHard)
+        assertEquals("terra_hard", terraHard!!.key)
+        assertTrue(terraHard.safetyMarginBoost > terra.safetyMarginBoost)
+
+        // Verify shifting biomes across Depths & Terra
+        assertEquals(
+            com.mrtwentysecond.magicsurvivalbot.core.BiomeType.GRASS_GREEN,
+            com.mrtwentysecond.magicsurvivalbot.core.MapProfile.classifyBiome(107f, 124f, 82f, 114f)
+        )
+        assertEquals(
+            com.mrtwentysecond.magicsurvivalbot.core.BiomeType.ASH_GREY,
+            com.mrtwentysecond.magicsurvivalbot.core.MapProfile.classifyBiome(120f, 118f, 119f, 118.7f)
+        )
+        assertEquals(
+            com.mrtwentysecond.magicsurvivalbot.core.BiomeType.CRIMSON_WAVE,
+            com.mrtwentysecond.magicsurvivalbot.core.MapProfile.classifyBiome(80f, 43f, 48f, 56.4f)
+        )
+        assertEquals(
+            com.mrtwentysecond.magicsurvivalbot.core.BiomeType.SAND_OCHRE,
+            com.mrtwentysecond.magicsurvivalbot.core.MapProfile.classifyBiome(148f, 126f, 82f, 128f)
+        )
+        assertEquals(
+            com.mrtwentysecond.magicsurvivalbot.core.BiomeType.DARK_ABYSS,
+            com.mrtwentysecond.magicsurvivalbot.core.MapProfile.classifyBiome(28f, 30f, 32f, 30f)
+        )
+    }
+
+    @Test
+    fun botConfigMigratesOldV12JoystickYToFixedPadCenter() {
+        val (migratedY, migratedR) = BotConfig.migrateJoystickDefaults(
+            savedVersion = 1,
+            rawAnchorY = 0.74f,
+            rawRadiusRatio = 0.16f
+        )
+        assertEquals(0.835f, migratedY, 0.001f)
+        assertEquals(0.145f, migratedR, 0.001f)
+
+        // User-customized coordinates on v1.3+ must be preserved
+        val (keptY, keptR) = BotConfig.migrateJoystickDefaults(
+            savedVersion = BotConfig.CURRENT_CONFIG_VERSION,
+            rawAnchorY = 0.74f,
+            rawRadiusRatio = 0.16f
+        )
+        assertEquals(0.74f, keptY, 0.001f)
+        assertEquals(0.16f, keptR, 0.001f)
+    }
 }

@@ -29,6 +29,24 @@ class MainActivity : AppCompatActivity() {
     private lateinit var config: BotConfig
     private var suppressListeners = false
 
+    private val targetMapKeys = listOf("auto", "depths", "terra", "terra_hard", "artificial_ecosystem", "other")
+    private val targetMapLabels = listOf(
+        "Otomatis (Deteksi Map & Biome dari Layar) ★",
+        "Depths (Map Dinamis Berubah-ubah)",
+        "Terra (Map Dinamis Berubah-ubah)",
+        "Terra (Hard) — Mode Ekstrem",
+        "Artificial Ecosystem (Map Dinamis)",
+        "Map Standar Lainnya"
+    )
+    private val targetMapDescs = listOf(
+        "Rekomendasi: otomatis mengenali Depths, Terra, atau map lain dari layar & menyesuaikan warna lantai tiap detik.",
+        "Fokus Depths: otomatis cari Depths di menu Area + adaptasi lantai berubah-ubah + margin hindar peluru +12%.",
+        "Fokus Terra: otomatis cari Terra di menu Area + adaptasi semua biome Terra + margin hindar peluru +15%.",
+        "Fokus Terra (Hard): margin hindar peluru/laser maksimal (+18%) untuk gelombang boss berat.",
+        "Fokus Artificial Ecosystem: otomatis beradaptasi saat tema zona berganti-ganti di tengah permainan.",
+        "Untuk map standar (Array Zone, Laboratory, City, Forest, dll.) dengan deteksi latar adaptif."
+    )
+
     private val moveModeKeys = listOf("hybrid", "cv_only", "kiting_only")
     private val moveModeLabels = listOf(
         "Otomatis Cerdas (Hindar + Ambil Orb + Muter) ★",
@@ -81,7 +99,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(BotForegroundService.EXTRA_RESULT_DATA, result.data)
             }
             ContextCompat.startForegroundService(this, intent)
-            Toast.makeText(this, "Floating Bot v1.1 aktif!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Floating Bot v1.3 aktif!", Toast.LENGTH_SHORT).show()
             updateStatusUI()
         } else {
             Toast.makeText(this, "Izin rekam layar dibatalkan.", Toast.LENGTH_SHORT).show()
@@ -122,6 +140,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupSpinners() {
         binding.spinnerSubject.adapter = simpleAdapter(UltimatePlanner.ALL_SUBJECTS)
         binding.spinnerClass.adapter = simpleAdapter(UltimatePlanner.ALL_CLASSES)
+        binding.spinnerTargetMap.adapter = simpleAdapter(targetMapLabels)
         binding.spinnerUpgradeStrategy.adapter = simpleAdapter(strategyLabels)
         binding.spinnerMoveMode.adapter = simpleAdapter(moveModeLabels)
         binding.spinnerKiting.adapter = simpleAdapter(kitingLabels)
@@ -144,20 +163,24 @@ class MainActivity : AppCompatActivity() {
         binding.switchOvermindDem.isChecked = config.autoPrioritizeOvermindDem
         binding.switchAutoComboBtn.isChecked = config.autoTriggerCombinationButton
 
+        val mapIdx = targetMapKeys.indexOf(config.targetMap).coerceAtLeast(0)
         val stratIdx = strategyKeys.indexOf(config.upgradeStrategy).coerceAtLeast(0)
         val modeIdx = moveModeKeys.indexOf(config.movementMode).coerceAtLeast(0)
         val kiteIdx = kitingKeys.indexOf(config.kitingPattern).coerceAtLeast(0)
         val joyIdx = joystickKeys.indexOf(config.joystickStyle).coerceAtLeast(0)
 
+        binding.spinnerTargetMap.setSelection(mapIdx)
         binding.spinnerUpgradeStrategy.setSelection(stratIdx)
         binding.spinnerMoveMode.setSelection(modeIdx)
         binding.spinnerKiting.setSelection(kiteIdx)
         binding.spinnerJoystickStyle.setSelection(joyIdx)
 
+        binding.tvTargetMapDesc.text = targetMapDescs[mapIdx]
         binding.tvStrategyDesc.text = strategyDescs[stratIdx]
         binding.tvMoveModeDesc.text = moveModeDescs[modeIdx]
         binding.tvKitingDesc.text = kitingDescs[kiteIdx]
 
+        binding.switchAutoSelectMap.isChecked = config.autoSelectTargetMap
         binding.switchCdrCritDmg.isChecked = config.prioritizeCdrCritDmg
         binding.switchAdaptiveStats.isChecked = config.adaptiveHeroStats
         binding.switchAutoPick.isChecked = config.autoPickUpgrade
@@ -227,6 +250,16 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
+            if (!BotAccessibilityService.canDispatchGestures()) {
+                Toast.makeText(
+                    this,
+                    "Izin gestur belum dimuat ulang. Matikan lalu nyalakan lagi Aksesibilitas 'Magic Survival AutoBot'!",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                return@setOnClickListener
+            }
+
             if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(
                     this,
@@ -265,6 +298,7 @@ class MainActivity : AppCompatActivity() {
                     refreshUltimateOptions(subject, cls, prevPref)
                     suppressListeners = false
                 }
+                binding.tvTargetMapDesc.text = targetMapDescs[binding.spinnerTargetMap.selectedItemPosition]
                 binding.tvStrategyDesc.text = strategyDescs[binding.spinnerUpgradeStrategy.selectedItemPosition]
                 binding.tvMoveModeDesc.text = moveModeDescs[binding.spinnerMoveMode.selectedItemPosition]
                 binding.tvKitingDesc.text = kitingDescs[binding.spinnerKiting.selectedItemPosition]
@@ -277,6 +311,7 @@ class MainActivity : AppCompatActivity() {
         binding.spinnerSubject.onItemSelectedListener = spinnerListener
         binding.spinnerClass.onItemSelectedListener = spinnerListener
         binding.spinnerUltimate.onItemSelectedListener = spinnerListener
+        binding.spinnerTargetMap.onItemSelectedListener = spinnerListener
         binding.spinnerUpgradeStrategy.onItemSelectedListener = spinnerListener
         binding.spinnerMoveMode.onItemSelectedListener = spinnerListener
         binding.spinnerKiting.onItemSelectedListener = spinnerListener
@@ -287,6 +322,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.switchOvermindDem.setOnCheckedChangeListener(switchListener)
         binding.switchAutoComboBtn.setOnCheckedChangeListener(switchListener)
+        binding.switchAutoSelectMap.setOnCheckedChangeListener(switchListener)
         binding.switchCdrCritDmg.setOnCheckedChangeListener(switchListener)
         binding.switchAdaptiveStats.setOnCheckedChangeListener(switchListener)
         binding.switchAutoPick.setOnCheckedChangeListener(switchListener)
@@ -328,6 +364,8 @@ class MainActivity : AppCompatActivity() {
             preferredUltimate = prefUlt,
             autoPrioritizeOvermindDem = binding.switchOvermindDem.isChecked,
             autoTriggerCombinationButton = binding.switchAutoComboBtn.isChecked,
+            targetMap = targetMapKeys[binding.spinnerTargetMap.selectedItemPosition],
+            autoSelectTargetMap = binding.switchAutoSelectMap.isChecked,
             upgradeStrategy = strategyKeys[binding.spinnerUpgradeStrategy.selectedItemPosition],
             movementMode = moveModeKeys[binding.spinnerMoveMode.selectedItemPosition],
             kitingPattern = kitingKeys[binding.spinnerKiting.selectedItemPosition],
@@ -374,13 +412,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatusUI() {
-        val accOk = BotAccessibilityService.isConnected()
+        val accConnected = BotAccessibilityService.isConnected()
+        val accGestures = BotAccessibilityService.canDispatchGestures()
         val ovOk = Settings.canDrawOverlays(this)
         val running = BotForegroundService.isServiceRunning
 
-        binding.tvAccStatus.text = if (accOk) "Aksesibilitas: AKTIF ✓" else "Aksesibilitas: BELUM AKTIF"
+        binding.tvAccStatus.text = when {
+            accConnected && accGestures -> "Aksesibilitas: AKTIF (Sentuhan OK ✓)"
+            accConnected && !accGestures -> "Aksesibilitas: PERLU RESTART (Matikan lalu Nyalakan!)"
+            else -> "Aksesibilitas: BELUM AKTIF"
+        }
         binding.tvAccStatus.setTextColor(
-            ContextCompat.getColor(this, if (accOk) R.color.accent_emerald else R.color.accent_amber)
+            ContextCompat.getColor(
+                this,
+                when {
+                    accConnected && accGestures -> R.color.accent_emerald
+                    accConnected -> R.color.accent_red
+                    else -> R.color.accent_amber
+                }
+            )
         )
 
         binding.tvOverlayStatusPerm.text = if (ovOk) "Tombol Melayang: AKTIF ✓" else "Tombol Melayang: BELUM AKTIF"

@@ -1,6 +1,7 @@
 package com.mrtwentysecond.magicsurvivalbot.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.os.Handler
@@ -44,6 +45,9 @@ class BotAccessibilityService : AccessibilityService() {
 
     // Live diagnostic telemetry shown on Floating Pill
     @Volatile
+    var hasGestureCapability: Boolean = false
+        private set
+    @Volatile
     var gestureOkCount: Int = 0
         private set
     @Volatile
@@ -53,6 +57,14 @@ class BotAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        refreshCapabilityState()
+    }
+
+    fun refreshCapabilityState(): Boolean {
+        val caps = serviceInfo?.capabilities ?: 0
+        val ok = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        hasGestureCapability = ok
+        return ok
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -79,16 +91,26 @@ class BotAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun resetTelemetry() {
+        gestureOkCount = 0
+        gestureFailCount = 0
+        consecutiveContinueCancels = 0
+        autoSwitchedToSwipe = false
+        refreshCapabilityState()
+    }
+
     fun gestureStatusTag(): String = when {
-        gestureFailCount >= 5 && gestureOkCount == 0 -> "G:BLOKIR!"
-        autoSwitchedToSwipe -> "G:SWP"
-        else -> "G:OK"
+        !hasGestureCapability -> "G:NO_CAP!"
+        gestureFailCount >= 2 && gestureOkCount == 0 -> "G:BLOKIR($gestureFailCount)"
+        gestureOkCount == 0 -> "G:WAIT"
+        autoSwitchedToSwipe -> "G:SWP($gestureOkCount)"
+        else -> "G:OK($gestureOkCount)"
     }
 
     /**
      * Update the target steering angle and kick off the 0ms-gap self-chaining joystick loop.
      */
-    fun steerJoystick(angleRad: Float, config: BotConfig, screenW: Int, screenH: Int, durationMs: Long = 140L) {
+    fun steerJoystick(angleRad: Float, config: BotConfig, screenW: Int, screenH: Int) {
         if (screenW <= 0 || screenH <= 0) return
         desiredAngleRad = angleRad
         latestConfig = config
@@ -96,6 +118,9 @@ class BotAccessibilityService : AccessibilityService() {
         latestScreenH = screenH
 
         mainHandler.post {
+            if (!hasGestureCapability) {
+                refreshCapabilityState()
+            }
             isJoystickActive = true
             val now = System.currentTimeMillis()
             // Watchdog: recover immediately if Android/HyperOS dropped a callback
@@ -122,7 +147,7 @@ class BotAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
 
         val anchorX = (cfg.joystickAnchorX * w).coerceIn(40f, w - 40f)
-        val anchorY = (cfg.joystickAnchorY * h).coerceIn(80f, h - 120f)
+        val anchorY = (cfg.joystickAnchorY * h).coerceIn(80f, h - 100f)
         val radius = min(w, h) * cfg.joystickRadiusRatio
         var targetX = (anchorX + cos(angle) * radius).coerceIn(24f, w - 24f)
         var targetY = (anchorY + sin(angle) * radius).coerceIn(60f, h - 60f)
@@ -131,12 +156,15 @@ class BotAccessibilityService : AccessibilityService() {
 
         if (useSwipeMode) {
             activeStroke = null
-            // Clean self-contained drag gesture (works on 100% of Android ROMs including HyperOS Game Turbo!)
+            // Clean self-contained drag-and-hold gesture (works on 100% of ROMs including HyperOS!)
+            val holdX = (targetX + cos(angle) * 2f).coerceIn(24f, w - 24f)
+            val holdY = (targetY + sin(angle) * 2f).coerceIn(60f, h - 60f)
             val swipePath = Path().apply {
                 moveTo(anchorX, anchorY)
                 lineTo(targetX, targetY)
+                lineTo(holdX, holdY)
             }
-            val swipeStroke = GestureDescription.StrokeDescription(swipePath, 0L, 260L, false)
+            val swipeStroke = GestureDescription.StrokeDescription(swipePath, 0L, 280L, false)
             sendStroke(swipeStroke, isContinuation = false, now = now)
             return
         }
@@ -154,7 +182,7 @@ class BotAccessibilityService : AccessibilityService() {
                 lineTo(targetX, targetY)
             }
             joystickHeldSinceMs = now
-            GestureDescription.StrokeDescription(path, 0L, 140L, true)
+            GestureDescription.StrokeDescription(path, 0L, 120L, true)
         } else {
             if (hypot(targetX - lastTouchX, targetY - lastTouchY) < 4f) {
                 microJitterSign = -microJitterSign
@@ -165,7 +193,7 @@ class BotAccessibilityService : AccessibilityService() {
                 moveTo(lastTouchX, lastTouchY)
                 lineTo(targetX, targetY)
             }
-            currentPrev.continueStroke(path, 0L, 140L, true)
+            currentPrev.continueStroke(path, 0L, 120L, true)
         }
 
         lastTouchX = targetX
@@ -262,6 +290,34 @@ class BotAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun swipeNorm(
+        x1Norm: Float,
+        y1Norm: Float,
+        x2Norm: Float,
+        y2Norm: Float,
+        screenW: Int,
+        screenH: Int,
+        durationMs: Long = 260L
+    ) {
+        if (screenW <= 0 || screenH <= 0) return
+        val x1 = (x1Norm * screenW).coerceIn(10f, screenW - 10f)
+        val y1 = (y1Norm * screenH).coerceIn(10f, screenH - 10f)
+        val x2 = (x2Norm * screenW).coerceIn(10f, screenW - 10f)
+        val y2 = (y2Norm * screenH).coerceIn(10f, screenH - 10f)
+
+        mainHandler.post {
+            isJoystickActive = false
+            releaseJoystickInternal()
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 900L), false)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }
+    }
+
     companion object {
         // Ignore Xiaomi HyperOS Game Turbo / SystemUI popups so they never falsely pause the bot!
         private val IGNORED_OVERLAY_PACKAGES = setOf(
@@ -284,5 +340,7 @@ class BotAccessibilityService : AccessibilityService() {
         var targetGamePackage: String = "com.vkslrzm.Zombie"
 
         fun isConnected(): Boolean = instance != null
+
+        fun canDispatchGestures(): Boolean = instance?.refreshCapabilityState() == true
     }
 }

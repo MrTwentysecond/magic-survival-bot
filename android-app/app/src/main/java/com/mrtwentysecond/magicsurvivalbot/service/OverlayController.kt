@@ -112,6 +112,21 @@ class OverlayController(
         }
     }
 
+    fun getBoundsNorm(screenW: Int, screenH: Int): com.mrtwentysecond.magicsurvivalbot.config.NormRect? {
+        val lp = params ?: return null
+        val view = rootView ?: return null
+        if (screenW <= 0 || screenH <= 0) return null
+        val vw = if (view.width > 0) view.width else (screenW * 0.62f).toInt()
+        val vh = if (view.height > 0) view.height else (screenH * 0.065f).toInt()
+        val padX = 0.015f
+        val padY = 0.012f
+        val x1 = (lp.x.toFloat() / screenW - padX).coerceIn(0f, 1f)
+        val y1 = (lp.y.toFloat() / screenH - padY).coerceIn(0f, 1f)
+        val x2 = ((lp.x + vw).toFloat() / screenW + padX).coerceIn(0f, 1f)
+        val y2 = ((lp.y + vh).toFloat() / screenH + padY).coerceIn(0f, 1f)
+        return com.mrtwentysecond.magicsurvivalbot.config.NormRect(x1, y1, x2, y2)
+    }
+
     fun hide() {
         mainHandler.post {
             val view = rootView ?: return@post
