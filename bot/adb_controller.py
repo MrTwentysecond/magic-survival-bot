@@ -1,4 +1,4 @@
-"""Android ADB controller for screen capture, taps, and smooth joystick swipes."""
+"""Android ADB controller with fast raw screencap, foreground guard, and continuous motionevent joystick."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import logging
 import math
 import random
 import re
+import struct
 import subprocess
 import threading
+import time
 from typing import Optional, Tuple
 
 import cv2
@@ -37,8 +39,17 @@ class ADBController:
         self.serial: str = adb_config.device_serial.strip()
         self.screen_size: Tuple[int, int] = (1080, 2400)
 
+        self._raw_screencap_ok: bool = adb_config.use_raw_screencap
+        self._shell_lock = threading.Lock()
+        self._input_shell: Optional[subprocess.Popen] = None
+
         self._swipe_lock = threading.Lock()
         self._swipe_thread: Optional[threading.Thread] = None
+
+        # Continuous motionevent joystick state
+        self._joystick_pressed: bool = False
+        self._last_touch_px: Tuple[int, int] = (0, 0)
+        self._last_press_time: float = 0.0
 
     def _base_cmd(self) -> list[str]:
         cmd = [self.adb_config.adb_path]
@@ -68,6 +79,37 @@ class ADBController:
             raise ADBError(f"ADB gagal ({result.returncode}): {err or 'unknown error'}")
         return result
 
+    def _ensure_input_shell(self) -> subprocess.Popen:
+        """Keep a single persistent `adb shell` process open for low-latency touch injection."""
+        if self._input_shell is not None and self._input_shell.poll() is None:
+            return self._input_shell
+
+        cmd = self._base_cmd() + ["shell"]
+        self._input_shell = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        return self._input_shell
+
+    def _send_shell_cmd(self, command: str) -> None:
+        """Write a single non-blocking shell line to the persistent ADB input stream."""
+        with self._shell_lock:
+            proc = self._ensure_input_shell()
+            if proc.stdin is None:
+                raise ADBError("Persistent ADB input shell stdin tidak tersedia.")
+            try:
+                proc.stdin.write((command + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except BrokenPipeError:
+                self._input_shell = None
+                proc = self._ensure_input_shell()
+                assert proc.stdin is not None
+                proc.stdin.write((command + "\n").encode("utf-8"))
+                proc.stdin.flush()
+
     def connect(self) -> str:
         """Connect to wireless ADB if configured, auto-detect device, and query resolution."""
         if self.adb_config.wireless_address.strip():
@@ -87,10 +129,12 @@ class ADBController:
 
         self.screen_size = self.query_screen_size()
         logger.info(
-            "Terhubung ke Android [%s] dengan resolusi %dx%d",
+            "Terhubung ke Android [%s] dengan resolusi %dx%d (joystick=%s, raw_cap=%s)",
             self.serial,
             self.screen_size[0],
             self.screen_size[1],
+            self.adb_config.joystick_mode,
+            self._raw_screencap_ok,
         )
         return self.serial
 
@@ -120,15 +164,108 @@ class ADBController:
         """Return (width, height) of the Android screen."""
         res = self._run(["shell", "wm", "size"])
         text = res.stdout.decode("utf-8", errors="replace")
-        # Prefer Override size if present, otherwise Physical size
         matches = re.findall(r"(\d+)x(\d+)", text)
         if matches:
             w, h = matches[-1]
             return int(w), int(h)
         return self.screen_size
 
+    def launch_app(self, package_name: str) -> None:
+        """Bring or launch the target Android app to the foreground."""
+        if not package_name:
+            return
+        if self.dry_run:
+            logger.info("[DRY-RUN] launch_app(%s)", package_name)
+            return
+        logger.info("Membuka aplikasi %s...", package_name)
+        try:
+            self._run(
+                [
+                    "shell",
+                    "monkey",
+                    "-p",
+                    package_name,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ]
+            )
+        except ADBError as exc:
+            logger.warning("Gagal auto-launch %s: %s", package_name, exc)
+
+    def get_foreground_package(self) -> str:
+        """Return the Android package name currently focused in the foreground."""
+        if self.dry_run:
+            return self.adb_config.target_package
+
+        try:
+            res = self._run(
+                [
+                    "shell",
+                    "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4",
+                ]
+            )
+            text = res.stdout.decode("utf-8", errors="replace")
+            # Matches patterns like `u0 com.vkslrzm.Zombie/com.unity3d.player.UnityPlayerActivity`
+            matches = re.findall(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/[a-zA-Z0-9_.$]+", text)
+            if matches:
+                return matches[-1]
+
+            # Fallback via activity manager resumed activity
+            res2 = self._run(
+                [
+                    "shell",
+                    "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 2",
+                ]
+            )
+            text2 = res2.stdout.decode("utf-8", errors="replace")
+            matches2 = re.findall(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/[a-zA-Z0-9_.$]+", text2)
+            if matches2:
+                return matches2[-1]
+        except ADBError as exc:
+            logger.debug("Gagal membaca foreground package: %s", exc)
+        return ""
+
+    @staticmethod
+    def decode_raw_screencap(raw_bytes: bytes) -> Optional[np.ndarray]:
+        """Decode Android raw uncompressed `screencap` (RGBA8888, 12 or 16-byte header) to BGR."""
+        if len(raw_bytes) < 16:
+            return None
+        w, h, fmt = struct.unpack_from("<III", raw_bytes, 0)
+        if w <= 0 or h <= 0 or w > 8192 or h > 8192:
+            return None
+        # Pixel format 1 = RGBA_8888, 2 = RGBX_8888
+        if fmt not in (1, 2):
+            return None
+
+        expected_pixels = w * h * 4
+        header_len = len(raw_bytes) - expected_pixels
+        if header_len not in (12, 16):
+            return None
+
+        rgba = np.frombuffer(raw_bytes, dtype=np.uint8, offset=header_len).reshape((h, w, 4))
+        return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+
     def capture_frame(self) -> np.ndarray:
-        """Capture current Android screen directly into an OpenCV BGR image."""
+        """
+        Capture current Android screen directly into an OpenCV BGR image.
+
+        Uses uncompressed raw `screencap` when enabled (5x-10x faster on device),
+        automatically falling back to PNG `screencap -p` if needed.
+        """
+        if self._raw_screencap_ok:
+            try:
+                res = self._run(["exec-out", "screencap"], binary=True)
+                frame = self.decode_raw_screencap(res.stdout)
+                if frame is not None:
+                    h, w = frame.shape[:2]
+                    self.screen_size = (w, h)
+                    return frame
+                logger.info("Raw screencap tidak cocok formatnya, beralih ke screencap PNG.")
+                self._raw_screencap_ok = False
+            except ADBError:
+                self._raw_screencap_ok = False
+
         res = self._run(["exec-out", "screencap", "-p"], binary=True)
         raw = np.frombuffer(res.stdout, dtype=np.uint8)
         frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
@@ -146,7 +283,8 @@ class ADBController:
         return x, y
 
     def tap_norm(self, x_norm: float, y_norm: float) -> Tuple[int, int]:
-        """Tap normalized screen coordinates with optional small pixel jitter."""
+        """Release joystick if held, then tap normalized screen coordinates."""
+        self.release_joystick()
         x, y = self.norm_to_px(x_norm, y_norm)
         jitter = self.gameplay_config.tap_jitter_px
         if jitter > 0:
@@ -158,35 +296,58 @@ class ADBController:
             return x, y
 
         self.wait_swipe_idle()
-        self._run(["shell", "input", "tap", str(x), str(y)])
+        self._send_shell_cmd(f"input touchscreen tap {x} {y}")
         return x, y
 
     def swipe_joystick(self, angle_rad: float, duration_ms: Optional[int] = None) -> None:
         """
-        Issue a non-blocking virtual joystick swipe along `angle_rad`.
+        Steer the virtual joystick along `angle_rad`.
 
-        If a previous swipe is still active, the new request is skipped so ADB input
-        commands never queue up and cause lag.
+        - In `motionevent` mode (default): holds touch DOWN once on the joystick anchor and
+          continuously streams MOVE coordinates through a persistent `adb shell` for instant,
+          zero-gap directional control.
+        - In `swipe` mode: sends fast non-blocking `input swipe` fallback gestures.
         """
         w, h = self.screen_size
         ax, ay = self.norm_to_px(*self.gameplay_config.joystick_anchor)
         radius = int(min(w, h) * self.gameplay_config.joystick_radius_ratio)
         tx = int(max(10, min(w - 10, round(ax + math.cos(angle_rad) * radius))))
         ty = int(max(10, min(h - 10, round(ay + math.sin(angle_rad) * radius))))
-        dur = duration_ms if duration_ms is not None else self.gameplay_config.swipe_duration_ms
 
         if self.dry_run:
             logger.debug(
-                "[DRY-RUN] swipe (%d,%d)->(%d,%d) %dms (%.1f deg)",
+                "[DRY-RUN] joystick (%d,%d)->(%d,%d) mode=%s (%.1f deg)",
                 ax,
                 ay,
                 tx,
                 ty,
-                dur,
+                self.adb_config.joystick_mode,
                 math.degrees(angle_rad),
             )
+            self._joystick_pressed = True
+            self._last_touch_px = (tx, ty)
             return
 
+        if self.adb_config.joystick_mode == "motionevent":
+            now = time.monotonic()
+            # Re-seat touch every 25s in case Android/Unity resets long continuous touches
+            if not self._joystick_pressed or (now - self._last_press_time) > 25.0:
+                if self._joystick_pressed:
+                    lx, ly = self._last_touch_px
+                    self._send_shell_cmd(f"input touchscreen motionevent UP {lx} {ly}")
+                self._send_shell_cmd(
+                    f"input touchscreen motionevent DOWN {ax} {ay} && "
+                    f"input touchscreen motionevent MOVE {tx} {ty}"
+                )
+                self._joystick_pressed = True
+                self._last_press_time = now
+            else:
+                self._send_shell_cmd(f"input touchscreen motionevent MOVE {tx} {ty}")
+            self._last_touch_px = (tx, ty)
+            return
+
+        # Fallback: non-blocking short swipe mode
+        dur = duration_ms if duration_ms is not None else self.gameplay_config.swipe_duration_ms
         with self._swipe_lock:
             if self._swipe_thread is not None and self._swipe_thread.is_alive():
                 return
@@ -194,7 +355,17 @@ class ADBController:
             def _worker() -> None:
                 try:
                     self._run(
-                        ["shell", "input", "swipe", str(ax), str(ay), str(tx), str(ty), str(dur)]
+                        [
+                            "shell",
+                            "input",
+                            "touchscreen",
+                            "swipe",
+                            str(ax),
+                            str(ay),
+                            str(tx),
+                            str(ty),
+                            str(dur),
+                        ]
                     )
                 except ADBError as exc:
                     logger.warning("Swipe joystick gagal: %s", exc)
@@ -202,8 +373,38 @@ class ADBController:
             self._swipe_thread = threading.Thread(target=_worker, daemon=True)
             self._swipe_thread.start()
 
+    def release_joystick(self) -> None:
+        """Immediately lift the virtual joystick finger if currently held down."""
+        if not self._joystick_pressed:
+            return
+        lx, ly = self._last_touch_px
+        self._joystick_pressed = False
+        if self.dry_run:
+            logger.debug("[DRY-RUN] joystick UP (%d, %d)", lx, ly)
+            return
+        try:
+            self._send_shell_cmd(f"input touchscreen motionevent UP {lx} {ly}")
+        except ADBError as exc:
+            logger.debug("Gagal melepas joystick: %s", exc)
+
     def wait_swipe_idle(self) -> None:
-        """Wait for any in-flight swipe command to finish before tapping UI buttons."""
+        """Wait for any in-flight fallback swipe command to finish."""
         thread = self._swipe_thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=1.5)
+            thread.join(timeout=1.0)
+
+    def close(self) -> None:
+        """Release any held touch and cleanly terminate the persistent ADB shell."""
+        self.release_joystick()
+        self.wait_swipe_idle()
+        with self._shell_lock:
+            if self._input_shell is not None:
+                try:
+                    if self._input_shell.stdin is not None:
+                        self._input_shell.stdin.write(b"exit\n")
+                        self._input_shell.stdin.flush()
+                    self._input_shell.wait(timeout=1.0)
+                except Exception:
+                    self._input_shell.kill()
+                finally:
+                    self._input_shell = None

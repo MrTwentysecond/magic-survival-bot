@@ -21,7 +21,14 @@ class ADBConfig:
     adb_path: str = "adb"
     device_serial: str = ""
     wireless_address: str = ""
-    capture_interval_sec: float = 0.15
+    target_package: str = "com.vkslrzm.Zombie"
+    auto_launch_game: bool = True
+    pause_when_outside_game: bool = True
+    stop_when_return_to_termux: bool = True
+    use_raw_screencap: bool = True
+    joystick_mode: str = "motionevent"  # motionevent | swipe
+    capture_interval_sec: float = 0.04
+    foreground_check_interval_sec: float = 0.45
     command_timeout_sec: float = 5.0
 
 
@@ -29,24 +36,25 @@ class ADBConfig:
 class GameplayConfig:
     movement_mode: str = "hybrid"  # hybrid | cv_only | kiting_only
     kiting_pattern: str = "circle"  # circle | figure8
-    kiting_angular_speed_rad: float = 0.75
-    kiting_blend_weight: float = 0.35
+    kiting_angular_speed_rad: float = 0.85
+    kiting_blend_weight: float = 0.30
     player_center: Tuple[float, float] = (0.5, 0.5)
-    joystick_anchor: Tuple[float, float] = (0.5, 0.76)
-    joystick_radius_ratio: float = 0.14
-    swipe_duration_ms: int = 380
-    steering_smoothing: float = 0.45
-    danger_radius_ratio: float = 0.24
-    enemy_repulsion_weight: float = 2.4
-    orb_attraction_weight: float = 1.15
+    joystick_anchor: Tuple[float, float] = (0.5, 0.84)
+    joystick_radius_ratio: float = 0.15
+    swipe_duration_ms: int = 220
+    steering_smoothing: float = 0.65
+    danger_radius_ratio: float = 0.28
+    enemy_repulsion_weight: float = 3.2
+    orb_attraction_weight: float = 1.25
     tap_jitter_px: int = 4
 
 
 @dataclass
 class VisionConfig:
+    analysis_width: int = 360
     hud_top_mask_ratio: float = 0.12
     hud_bottom_mask_ratio: float = 0.06
-    player_mask_radius_ratio: float = 0.055
+    player_mask_radius_ratio: float = 0.085
     min_enemy_area_px: int = 120
     max_enemy_area_px: int = 18000
     enemy_brightness_delta: int = 26
@@ -73,7 +81,7 @@ class BuildConfig:
 class AutomationConfig:
     auto_pick_upgrade: bool = True
     auto_restart: bool = True
-    post_tap_delay_sec: float = 0.65
+    post_tap_delay_sec: float = 0.55
     save_debug_frames: bool = False
     debug_frame_dir: str = "debug_frames"
     debug_save_every_n_frames: int = 10
@@ -111,11 +119,24 @@ class BotConfig:
             raw = json.load(fh)
 
         adb_raw = raw.get("adb", {})
+        joystick_mode = str(adb_raw.get("joystick_mode", "motionevent"))
+        if joystick_mode not in {"motionevent", "swipe"}:
+            raise ValueError(
+                f"adb.joystick_mode tidak valid: {joystick_mode!r}. "
+                "Gunakan 'motionevent' atau 'swipe'."
+            )
         adb = ADBConfig(
             adb_path=adb_raw.get("adb_path", "adb"),
             device_serial=adb_raw.get("device_serial", ""),
             wireless_address=adb_raw.get("wireless_address", ""),
-            capture_interval_sec=float(adb_raw.get("capture_interval_sec", 0.15)),
+            target_package=str(adb_raw.get("target_package", "com.vkslrzm.Zombie")),
+            auto_launch_game=bool(adb_raw.get("auto_launch_game", True)),
+            pause_when_outside_game=bool(adb_raw.get("pause_when_outside_game", True)),
+            stop_when_return_to_termux=bool(adb_raw.get("stop_when_return_to_termux", True)),
+            use_raw_screencap=bool(adb_raw.get("use_raw_screencap", True)),
+            joystick_mode=joystick_mode,
+            capture_interval_sec=float(adb_raw.get("capture_interval_sec", 0.04)),
+            foreground_check_interval_sec=float(adb_raw.get("foreground_check_interval_sec", 0.45)),
             command_timeout_sec=float(adb_raw.get("command_timeout_sec", 5.0)),
         )
 
@@ -129,16 +150,16 @@ class BotConfig:
         gameplay = GameplayConfig(
             movement_mode=movement_mode,
             kiting_pattern=gp_raw.get("kiting_pattern", "circle"),
-            kiting_angular_speed_rad=float(gp_raw.get("kiting_angular_speed_rad", 0.75)),
-            kiting_blend_weight=float(gp_raw.get("kiting_blend_weight", 0.35)),
+            kiting_angular_speed_rad=float(gp_raw.get("kiting_angular_speed_rad", 0.85)),
+            kiting_blend_weight=float(gp_raw.get("kiting_blend_weight", 0.30)),
             player_center=tuple(gp_raw.get("player_center", [0.5, 0.5])),
-            joystick_anchor=tuple(gp_raw.get("joystick_anchor", [0.5, 0.76])),
-            joystick_radius_ratio=float(gp_raw.get("joystick_radius_ratio", 0.14)),
-            swipe_duration_ms=int(gp_raw.get("swipe_duration_ms", 380)),
-            steering_smoothing=float(gp_raw.get("steering_smoothing", 0.45)),
-            danger_radius_ratio=float(gp_raw.get("danger_radius_ratio", 0.24)),
-            enemy_repulsion_weight=float(gp_raw.get("enemy_repulsion_weight", 2.4)),
-            orb_attraction_weight=float(gp_raw.get("orb_attraction_weight", 1.15)),
+            joystick_anchor=tuple(gp_raw.get("joystick_anchor", [0.5, 0.84])),
+            joystick_radius_ratio=float(gp_raw.get("joystick_radius_ratio", 0.15)),
+            swipe_duration_ms=int(gp_raw.get("swipe_duration_ms", 220)),
+            steering_smoothing=float(gp_raw.get("steering_smoothing", 0.65)),
+            danger_radius_ratio=float(gp_raw.get("danger_radius_ratio", 0.28)),
+            enemy_repulsion_weight=float(gp_raw.get("enemy_repulsion_weight", 3.2)),
+            orb_attraction_weight=float(gp_raw.get("orb_attraction_weight", 1.25)),
             tap_jitter_px=int(gp_raw.get("tap_jitter_px", 4)),
         )
 
@@ -153,9 +174,10 @@ class BotConfig:
             for item in vis_raw.get("orb_hsv_ranges", [])
         ]
         vision = VisionConfig(
+            analysis_width=int(vis_raw.get("analysis_width", 360)),
             hud_top_mask_ratio=float(vis_raw.get("hud_top_mask_ratio", 0.12)),
             hud_bottom_mask_ratio=float(vis_raw.get("hud_bottom_mask_ratio", 0.06)),
-            player_mask_radius_ratio=float(vis_raw.get("player_mask_radius_ratio", 0.055)),
+            player_mask_radius_ratio=float(vis_raw.get("player_mask_radius_ratio", 0.085)),
             min_enemy_area_px=int(vis_raw.get("min_enemy_area_px", 120)),
             max_enemy_area_px=int(vis_raw.get("max_enemy_area_px", 18000)),
             enemy_brightness_delta=int(vis_raw.get("enemy_brightness_delta", 26)),
@@ -182,7 +204,7 @@ class BotConfig:
         automation = AutomationConfig(
             auto_pick_upgrade=bool(auto_raw.get("auto_pick_upgrade", True)),
             auto_restart=bool(auto_raw.get("auto_restart", True)),
-            post_tap_delay_sec=float(auto_raw.get("post_tap_delay_sec", 0.65)),
+            post_tap_delay_sec=float(auto_raw.get("post_tap_delay_sec", 0.55)),
             save_debug_frames=bool(auto_raw.get("save_debug_frames", False)),
             debug_frame_dir=str(auto_raw.get("debug_frame_dir", "debug_frames")),
             debug_save_every_n_frames=int(auto_raw.get("debug_save_every_n_frames", 10)),

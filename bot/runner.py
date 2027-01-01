@@ -38,7 +38,9 @@ class SessionStats:
 
 
 class MagicSurvivalBot:
-    """Orchestrates screen capture, OpenCV analysis, OCR selection, and ADB control."""
+    """Orchestrates screen capture, OpenCV analysis, OCR selection, and safe ADB control."""
+
+    TERMUX_PACKAGE = "com.termux"
 
     def __init__(
         self,
@@ -57,15 +59,74 @@ class MagicSurvivalBot:
         self.debug_view = debug_view
         self.stats = SessionStats()
         self._running = False
+        self._game_seen_active = False
+        self._is_paused_outside_game = False
+        self._last_fg_check = 0.0
+        self._last_fg_package = ""
+
+    def check_foreground_guard(self, now: Optional[float] = None) -> str:
+        """
+        Verify whether Magic Survival is currently in the foreground.
+
+        Returns:
+            "active" - Magic Survival is active on screen; safe to send touches.
+            "pause"  - User left the game (e.g. Home/other app); release joystick & pause.
+            "stop"   - User returned to Termux after playing; release joystick & stop bot.
+        """
+        if not self.config.adb.pause_when_outside_game:
+            return "active"
+
+        target_pkg = self.config.adb.target_package.strip()
+        if not target_pkg:
+            return "active"
+
+        t = time.monotonic() if now is None else now
+        if (t - self._last_fg_check) >= self.config.adb.foreground_check_interval_sec or not self._last_fg_package:
+            self._last_fg_package = self.adb.get_foreground_package()
+            self._last_fg_check = t
+
+        fg = self._last_fg_package
+        if not fg:
+            # If dumpsys temporarily returned empty, avoid false pause mid-run
+            return "active" if self._game_seen_active else "pause"
+
+        if fg == target_pkg:
+            if self._is_paused_outside_game:
+                logger.info("[LANJUT] Magic Survival kembali di layar depan — bot aktif lagi.")
+            self._game_seen_active = True
+            self._is_paused_outside_game = False
+            return "active"
+
+        # Immediately lift virtual finger whenever outside Magic Survival!
+        self.adb.release_joystick()
+
+        if (
+            self.config.adb.stop_when_return_to_termux
+            and self._game_seen_active
+            and fg == self.TERMUX_PACKAGE
+        ):
+            logger.info(
+                "[BERHENTI OTOMATIS] Anda kembali ke Termux — joystick dilepas dan bot berhenti dengan aman."
+            )
+            return "stop"
+
+        if not self._is_paused_outside_game:
+            logger.info(
+                "[JEDA] Magic Survival tidak di layar depan (aktif: %s) — semua sentuhan dihentikan sementara.",
+                fg,
+            )
+            self._is_paused_outside_game = True
+        return "pause"
 
     def step(self, frame: np.ndarray) -> tuple[FrameAnalysis, Optional[float]]:
         """Process a single captured screenshot and execute the appropriate bot action."""
         self.stats.frames_processed += 1
 
-        # Read status banner via OCR periodically (or whenever OCR is available)
+        # Keep OCR off the hot gameplay path; only run OCR when visual state suggests UI/modal
+        # or periodically every 8 frames to catch GAME_OVER / MAIN_MENU text.
         banner_text = ""
         game_over_text = ""
-        if self.selector.tesseract_available and self.stats.frames_processed % 3 == 1:
+        if self.selector.tesseract_available and self.stats.frames_processed % 8 == 1:
             banner_text = self.selector.read_region_text(
                 frame, self.config.ui_regions.status_banner_region
             )
@@ -83,7 +144,7 @@ class MagicSurvivalBot:
             steer_angle = decision.angle_rad
             self.adb.swipe_joystick(decision.angle_rad)
 
-            if self.stats.frames_processed % 15 == 0:
+            if self.stats.frames_processed % 20 == 0:
                 logger.info(
                     "[PLAYING] musuh=%d | orb=%d | arah=%.0f° | bahaya=%s | fps=%.1f",
                     len(analysis.enemies),
@@ -94,6 +155,7 @@ class MagicSurvivalBot:
                 )
 
         elif analysis.state in {GameState.LEVEL_UP, GameState.CHEST_OR_ARTIFACT}:
+            self.adb.release_joystick()
             if self.config.automation.auto_pick_upgrade:
                 choice = self.selector.choose_upgrade(frame, analysis.state)
                 logger.info(
@@ -112,6 +174,7 @@ class MagicSurvivalBot:
                 time.sleep(self.config.automation.post_tap_delay_sec)
 
         elif analysis.state == GameState.GAME_OVER:
+            self.adb.release_joystick()
             if self.config.automation.auto_restart:
                 logger.info("[GAME_OVER] Menekan tombol konfirmasi untuk mulai ulang...")
                 self.adb.tap_norm(*self.config.ui_regions.game_over_confirm_button)
@@ -119,6 +182,7 @@ class MagicSurvivalBot:
                 time.sleep(self.config.automation.post_tap_delay_sec * 1.5)
 
         elif analysis.state == GameState.MAIN_MENU:
+            self.adb.release_joystick()
             if self.config.automation.auto_restart:
                 logger.info("[MAIN_MENU] Menekan tombol Start untuk memulai run baru...")
                 self.adb.tap_norm(*self.config.ui_regions.main_menu_start_button)
@@ -150,7 +214,6 @@ class MagicSurvivalBot:
             cv2.imwrite(str(out_path), overlay)
 
         if self.debug_view:
-            # Resize preview to comfortable desktop height
             h, w = overlay.shape[:2]
             scale = min(1.0, 820.0 / max(1, h))
             preview = cv2.resize(overlay, (int(w * scale), int(h * scale)))
@@ -160,22 +223,31 @@ class MagicSurvivalBot:
                 self._running = False
 
     def run(self) -> SessionStats:
-        """Connect to Android via ADB and run the continuous automation loop."""
+        """Connect to Android via ADB, optionally launch Magic Survival, and run the bot loop."""
         self.adb.connect()
         self.stats = SessionStats(start_time=time.monotonic())
         self._running = True
+        self._game_seen_active = False
+        self._is_paused_outside_game = False
+
+        if self.config.adb.auto_launch_game and self.config.adb.target_package:
+            self.adb.launch_app(self.config.adb.target_package)
+            # Give Android ~1.5s to bring Magic Survival to the foreground
+            time.sleep(1.5)
 
         logger.info(
-            "Bot Magic Survival dimulai! Mode=%s | AutoPick=%s | AutoRestart=%s | DryRun=%s",
+            "Bot Magic Survival v2 dimulai! Mode=%s | Joystick=%s | AutoStopTermux=%s | DryRun=%s",
             self.config.gameplay.movement_mode,
-            self.config.automation.auto_pick_upgrade,
-            self.config.automation.auto_restart,
+            self.config.adb.joystick_mode,
+            self.config.adb.stop_when_return_to_termux,
             self.adb.dry_run,
         )
-        logger.info("Tekan Ctrl+C kapan saja untuk menghentikan bot dengan aman.")
+        logger.info(
+            "Cara berhenti paling mudah: cukup keluar dari game dan kembali ke Termux (atau tekan Ctrl+C)."
+        )
 
         max_sec = self.config.automation.max_run_minutes * 60.0
-        interval = max(0.02, self.config.adb.capture_interval_sec)
+        interval = max(0.01, self.config.adb.capture_interval_sec)
 
         try:
             while self._running:
@@ -188,10 +260,18 @@ class MagicSurvivalBot:
                     )
                     break
 
+                guard = self.check_foreground_guard()
+                if guard == "stop":
+                    break
+                if guard == "pause":
+                    time.sleep(0.35)
+                    continue
+
                 try:
                     frame = self.adb.capture_frame()
                     self.step(frame)
                 except ADBError as exc:
+                    self.adb.release_joystick()
                     logger.error("Kendala ADB: %s (mencoba ulang dalam 1.5 detik)", exc)
                     time.sleep(1.5)
                     continue
@@ -205,7 +285,7 @@ class MagicSurvivalBot:
             logger.info("Dihentikan oleh pengguna (Ctrl+C).")
         finally:
             self._running = False
-            self.adb.wait_swipe_idle()
+            self.adb.close()
             if self.debug_view:
                 try:
                     cv2.destroyAllWindows()

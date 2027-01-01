@@ -14,7 +14,7 @@ from bot.runner import MagicSurvivalBot
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Magic Survival Auto-Bot untuk HP Android (ADB + OpenCV Real-Time)",
+        description="Magic Survival Auto-Bot v2 untuk HP Android (ADB + OpenCV Real-Time)",
     )
     parser.add_argument(
         "--config",
@@ -29,13 +29,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--wireless",
         default="",
-        help="Alamat Wireless Debugging HP Android, contoh: 192.168.1.12:37425",
+        help="Alamat Wireless Debugging HP Android, contoh: 192.168.100.65:35563",
     )
     parser.add_argument(
         "--mode",
         choices=["hybrid", "cv_only", "kiting_only"],
         default=None,
         help="Override movement_mode dari config.json",
+    )
+    parser.add_argument(
+        "--joystick-mode",
+        choices=["motionevent", "swipe"],
+        default=None,
+        help="Override mode joystick: 'motionevent' (halus/real-time) atau 'swipe' (fallback)",
+    )
+    parser.add_argument(
+        "--no-auto-launch",
+        action="store_true",
+        help="Jangan otomatis membuka Magic Survival saat bot mulai",
     )
     parser.add_argument(
         "--dry-run",
@@ -81,6 +92,10 @@ def main(argv: list[str] | None = None) -> int:
         config.adb.wireless_address = args.wireless
     if args.mode:
         config.gameplay.movement_mode = args.mode
+    if args.joystick_mode:
+        config.adb.joystick_mode = args.joystick_mode
+    if args.no_auto_launch:
+        config.adb.auto_launch_game = False
     if args.save_debug:
         config.automation.save_debug_frames = True
 
