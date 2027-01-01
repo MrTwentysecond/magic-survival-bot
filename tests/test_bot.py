@@ -283,3 +283,100 @@ def test_calibration_grid_renders_same_shape() -> None:
     annotated = render_calibration_grid(frame, cfg)
     assert annotated.shape == frame.shape
     assert not np.array_equal(annotated, frame)
+
+
+def test_ultimate_planner_detects_character_class_and_matching_ultimate() -> None:
+    from bot.ultimate_planner import BUILTIN_ULTIMATE_RECIPES, UltimatePlanner
+
+    assert len(BUILTIN_ULTIMATE_RECIPES) == 28
+
+    planner = UltimatePlanner(enabled=True, configured_subject="auto", configured_class="auto")
+    plan = planner.update_from_screen_text("TEST SUBJECT: Summoner | CLASS: Summoner")
+    assert plan is not None
+    assert plan.subject == "Summoner"
+    assert plan.class_name == "Summoner"
+    assert plan.target_ultimate is not None
+    assert plan.target_ultimate.name == "Aura Blade"
+    assert plan.target_ultimate.combination == "Telekinetic Sword"
+    assert len(plan.available_ultimates) == 2  # Aura Blade + Valkyrie
+
+    # Choosing second Ultimate option via preferred_ultimate
+    planner_valk = UltimatePlanner(
+        enabled=True,
+        configured_subject="Summoner",
+        configured_class="Summoner",
+        preferred_ultimate="Valkyrie",
+    )
+    assert planner_valk.active_detection.target_ultimate is not None
+    assert planner_valk.active_detection.target_ultimate.name == "Valkyrie"
+    assert planner_valk.active_detection.target_ultimate.combination == "Mana Spear"
+
+    # Jack O'Lantern works with ANY class -> Hallucination (Teleport)
+    planner_jack = UltimatePlanner(
+        enabled=True,
+        configured_subject="Jack O'Lantern",
+        configured_class="Wizard",
+    )
+    assert planner_jack.active_detection.target_ultimate is not None
+    assert planner_jack.active_detection.target_ultimate.name == "Hallucination"
+
+    # Mismatched Character + Class -> no Ultimate, clear warning message
+    planner_mismatch = UltimatePlanner(
+        enabled=True,
+        configured_subject="Summoner",
+        configured_class="Wizard",
+    )
+    assert planner_mismatch.active_detection.target_ultimate is None
+    assert "tidak memiliki pasangan Ultimate" in planner_mismatch.active_detection.status_message
+
+
+def test_ocr_selector_boosts_ultimate_skills_and_overrides_avoid_list() -> None:
+    from bot.ultimate_planner import UltimatePlanner
+
+    cfg = BotConfig.load(CONFIG_PATH)
+    vision = VisionAnalyzer(cfg)
+
+    # Summoner -> Aura Blade requires Spirit (Magic Blade) + Electric Shock (Chain Lightning)
+    # Even though Electric Zone is #1 in default config.json, Spirit must win!
+    planner_aura = UltimatePlanner(
+        enabled=True,
+        configured_subject="Summoner",
+        configured_class="Summoner",
+    )
+    selector_aura = OCRUpgradeSelector(cfg, vision, ultimate_planner=planner_aura)
+    choice = selector_aura.score_card_texts(
+        ["Electric Zone Lv.1", "Magic Blade Lv.7", "Haste Lv.1"],
+        GameState.LEVEL_UP,
+    )
+    assert choice.card_index == 1
+    assert "Aura Blade" in choice.reason
+
+    # Jack O'Lantern -> Hallucination requires Cloaking (which is in config.json avoid_list!)
+    planner_jack = UltimatePlanner(
+        enabled=True,
+        configured_subject="Jack O'Lantern",
+        configured_class="Shaman",
+    )
+    selector_jack = OCRUpgradeSelector(cfg, vision, ultimate_planner=planner_jack)
+    choice_jack = selector_jack.score_card_texts(
+        ["Electric Zone Lv.1", "Cloaking Lv.1", "Blizzard Lv.1"],
+        GameState.LEVEL_UP,
+    )
+    assert choice_jack.card_index == 1
+    assert "Hallucination" in choice_jack.reason
+
+
+def test_vision_detects_ultimate_unlock_and_combination_ready_icon() -> None:
+    cfg = BotConfig.load(CONFIG_PATH)
+    vision = VisionAnalyzer(cfg)
+
+    frame = _make_level_up_frame(gold_banner=False)
+    assert vision.analyze(frame, banner_text="ULTIMATE ACQUIRED: AURA BLADE").state == GameState.ULTIMATE_UNLOCK
+    assert vision.is_magic_combination_ready(frame) is False
+
+    # Draw bright magenta glow at magic_combination_button
+    h, w = frame.shape[:2]
+    bx, by = cfg.ui_regions.magic_combination_button
+    cv2.circle(frame, (int(bx * w), int(by * h)), 22, (200, 40, 255), -1)
+    assert vision.is_magic_combination_ready(frame) is True
+

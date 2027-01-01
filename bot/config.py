@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 @dataclass
@@ -78,6 +78,18 @@ class BuildConfig:
 
 
 @dataclass
+class UltimateConfig:
+    enabled: bool = True
+    auto_detect_from_screen: bool = True
+    subject: str = "auto"
+    class_name: str = "auto"
+    preferred_ultimate: str = ""
+    auto_prioritize_overmind_dem: bool = False
+    auto_trigger_combination_button: bool = True
+    custom_recipes: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
 class AutomationConfig:
     auto_pick_upgrade: bool = True
     auto_restart: bool = True
@@ -93,11 +105,13 @@ class UIRegionsConfig:
     upgrade_cards: List[Tuple[float, float, float, float]] = field(default_factory=list)
     magic_combination_button: Tuple[float, float] = (0.76, 0.14)
     chest_confirm_button: Tuple[float, float] = (0.50, 0.84)
+    ultimate_confirm_button: Tuple[float, float] = (0.50, 0.82)
     game_over_confirm_button: Tuple[float, float] = (0.50, 0.84)
     main_menu_start_button: Tuple[float, float] = (0.50, 0.82)
     pause_resume_button: Tuple[float, float] = (0.50, 0.48)
     status_banner_region: Tuple[float, float, float, float] = (0.12, 0.08, 0.88, 0.22)
     game_over_region: Tuple[float, float, float, float] = (0.15, 0.15, 0.85, 0.36)
+    subject_class_ocr_region: Tuple[float, float, float, float] = (0.06, 0.10, 0.94, 0.78)
 
 
 @dataclass
@@ -106,6 +120,7 @@ class BotConfig:
     gameplay: GameplayConfig
     vision: VisionConfig
     build: BuildConfig
+    ultimate: UltimateConfig
     automation: AutomationConfig
     ui_regions: UIRegionsConfig
 
@@ -200,6 +215,18 @@ class BotConfig:
             avoid_list=list(build_raw.get("avoid_list", [])),
         )
 
+        ult_raw = raw.get("ultimate", {})
+        ultimate = UltimateConfig(
+            enabled=bool(ult_raw.get("enabled", True)),
+            auto_detect_from_screen=bool(ult_raw.get("auto_detect_from_screen", True)),
+            subject=str(ult_raw.get("subject", "auto")),
+            class_name=str(ult_raw.get("class_name", "auto")),
+            preferred_ultimate=str(ult_raw.get("preferred_ultimate", "")),
+            auto_prioritize_overmind_dem=bool(ult_raw.get("auto_prioritize_overmind_dem", False)),
+            auto_trigger_combination_button=bool(ult_raw.get("auto_trigger_combination_button", True)),
+            custom_recipes=list(ult_raw.get("custom_recipes", [])),
+        )
+
         auto_raw = raw.get("automation", {})
         automation = AutomationConfig(
             auto_pick_upgrade=bool(auto_raw.get("auto_pick_upgrade", True)),
@@ -227,11 +254,13 @@ class BotConfig:
             upgrade_cards=upgrade_cards,
             magic_combination_button=tuple(ui_raw.get("magic_combination_button", [0.76, 0.14])),
             chest_confirm_button=tuple(ui_raw.get("chest_confirm_button", [0.50, 0.84])),
+            ultimate_confirm_button=tuple(ui_raw.get("ultimate_confirm_button", [0.50, 0.82])),
             game_over_confirm_button=tuple(ui_raw.get("game_over_confirm_button", [0.50, 0.84])),
             main_menu_start_button=tuple(ui_raw.get("main_menu_start_button", [0.50, 0.82])),
             pause_resume_button=tuple(ui_raw.get("pause_resume_button", [0.50, 0.48])),
             status_banner_region=tuple(ui_raw.get("status_banner_region", [0.12, 0.08, 0.88, 0.22])),
             game_over_region=tuple(ui_raw.get("game_over_region", [0.15, 0.15, 0.85, 0.36])),
+            subject_class_ocr_region=tuple(ui_raw.get("subject_class_ocr_region", [0.06, 0.10, 0.94, 0.78])),
         )
 
         return cls(
@@ -239,6 +268,7 @@ class BotConfig:
             gameplay=gameplay,
             vision=vision,
             build=build,
+            ultimate=ultimate,
             automation=automation,
             ui_regions=ui_regions,
         )

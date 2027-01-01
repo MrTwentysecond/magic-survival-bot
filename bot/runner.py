@@ -16,6 +16,7 @@ from bot.adb_controller import ADBController, ADBError
 from bot.config import BotConfig
 from bot.navigator import Navigator
 from bot.ocr_selector import OCRUpgradeSelector
+from bot.ultimate_planner import UltimatePlanner, UltimateRecipe
 from bot.vision import FrameAnalysis, GameState, VisionAnalyzer
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ class SessionStats:
     frames_processed: int = 0
     upgrades_picked: int = 0
     restarts_triggered: int = 0
+    ultimates_unlocked: int = 0
     start_time: float = 0.0
 
     @property
@@ -37,8 +39,41 @@ class SessionStats:
         return self.frames_processed / self.elapsed_sec if self.start_time else 0.0
 
 
+def build_ultimate_planner(config: BotConfig) -> UltimatePlanner:
+    """Create an UltimatePlanner from BotConfig (including any user custom_recipes)."""
+    custom: list[UltimateRecipe] = []
+    for item in config.ultimate.custom_recipes:
+        try:
+            custom.append(
+                UltimateRecipe(
+                    name=str(item["name"]),
+                    subject=str(item["subject"]),
+                    class_name=str(item.get("class_name", item["subject"])),
+                    combination=str(item["combination"]),
+                    primary_magic=str(item["primary_magic"]),
+                    primary_attribute=str(item.get("primary_attribute", "")),
+                    secondary_magic=str(item["secondary_magic"]),
+                    secondary_attribute=str(item.get("secondary_attribute", "")),
+                    combination_aliases=tuple(item.get("combination_aliases", [])),
+                    subject_aliases=tuple(item.get("subject_aliases", [])),
+                    class_aliases=tuple(item.get("class_aliases", [])),
+                )
+            )
+        except KeyError as exc:
+            logger.warning("Mengabaikan custom_recipes tidak lengkap (kurang field %s)", exc)
+
+    return UltimatePlanner(
+        enabled=config.ultimate.enabled,
+        configured_subject=config.ultimate.subject,
+        configured_class=config.ultimate.class_name,
+        preferred_ultimate=config.ultimate.preferred_ultimate,
+        auto_prioritize_overmind_dem=config.ultimate.auto_prioritize_overmind_dem,
+        custom_recipes=custom,
+    )
+
+
 class MagicSurvivalBot:
-    """Orchestrates screen capture, OpenCV analysis, OCR selection, and safe ADB control."""
+    """Orchestrates screen capture, OpenCV analysis, Ultimate planning, OCR, and safe ADB control."""
 
     TERMUX_PACKAGE = "com.termux"
 
@@ -49,13 +84,15 @@ class MagicSurvivalBot:
         vision: Optional[VisionAnalyzer] = None,
         navigator: Optional[Navigator] = None,
         selector: Optional[OCRUpgradeSelector] = None,
+        ultimate_planner: Optional[UltimatePlanner] = None,
         debug_view: bool = False,
     ) -> None:
         self.config = config
         self.adb = adb
         self.vision = vision or VisionAnalyzer(config)
         self.navigator = navigator or Navigator(config.gameplay)
-        self.selector = selector or OCRUpgradeSelector(config, self.vision)
+        self.ultimate_planner = ultimate_planner or build_ultimate_planner(config)
+        self.selector = selector or OCRUpgradeSelector(config, self.vision, self.ultimate_planner)
         self.debug_view = debug_view
         self.stats = SessionStats()
         self._running = False
@@ -87,7 +124,6 @@ class MagicSurvivalBot:
 
         fg = self._last_fg_package
         if not fg:
-            # If dumpsys temporarily returned empty, avoid false pause mid-run
             return "active" if self._game_seen_active else "pause"
 
         if fg == target_pkg:
@@ -97,7 +133,6 @@ class MagicSurvivalBot:
             self._is_paused_outside_game = False
             return "active"
 
-        # Immediately lift virtual finger whenever outside Magic Survival!
         self.adb.release_joystick()
 
         if (
@@ -118,12 +153,20 @@ class MagicSurvivalBot:
             self._is_paused_outside_game = True
         return "pause"
 
+    def _try_detect_subject_and_class(self, frame: np.ndarray) -> None:
+        """Scan screen text via OCR to auto-detect Character (Subject) and Class for Ultimate."""
+        if not self.config.ultimate.enabled or not self.config.ultimate.auto_detect_from_screen:
+            return
+        if not self.selector.tesseract_available:
+            return
+        text = self.selector.read_subject_class_text(frame)
+        if text:
+            self.ultimate_planner.update_from_screen_text(text)
+
     def step(self, frame: np.ndarray) -> tuple[FrameAnalysis, Optional[float]]:
         """Process a single captured screenshot and execute the appropriate bot action."""
         self.stats.frames_processed += 1
 
-        # Keep OCR off the hot gameplay path; only run OCR when visual state suggests UI/modal
-        # or periodically every 8 frames to catch GAME_OVER / MAIN_MENU text.
         banner_text = ""
         game_over_text = ""
         if self.selector.tesseract_available and self.stats.frames_processed % 8 == 1:
@@ -145,18 +188,36 @@ class MagicSurvivalBot:
             self.adb.swipe_joystick(decision.angle_rad)
 
             if self.stats.frames_processed % 20 == 0:
+                ult = self.ultimate_planner.active_detection.target_ultimate
+                ult_tag = f" | ult={ult.name}" if ult else ""
                 logger.info(
-                    "[PLAYING] musuh=%d | orb=%d | arah=%.0f° | bahaya=%s | fps=%.1f",
+                    "[PLAYING] musuh=%d | orb=%d | arah=%.0f° | bahaya=%s | fps=%.1f%s",
                     len(analysis.enemies),
                     len(analysis.orbs),
                     math.degrees(decision.angle_rad),
                     "YA" if decision.in_danger else "tidak",
                     self.stats.fps,
+                    ult_tag,
                 )
 
         elif analysis.state in {GameState.LEVEL_UP, GameState.CHEST_OR_ARTIFACT}:
             self.adb.release_joystick()
             if self.config.automation.auto_pick_upgrade:
+                # If on LEVEL_UP and Magic Combination button is glowing, open it first
+                if (
+                    analysis.state == GameState.LEVEL_UP
+                    and self.config.build.prefer_magic_combination
+                    and self.config.ultimate.auto_trigger_combination_button
+                    and self.vision.is_magic_combination_ready(frame)
+                ):
+                    logger.info("[MAGIC COMBINATION] Tombol kombinasi menyala — membuka menu kombinasi...")
+                    self.adb.tap_norm(*self.config.ui_regions.magic_combination_button)
+                    time.sleep(self.config.automation.post_tap_delay_sec)
+                    try:
+                        frame = self.adb.capture_frame()
+                    except ADBError:
+                        pass
+
                 choice = self.selector.choose_upgrade(frame, analysis.state)
                 logger.info(
                     "[%s] Memilih kartu #%d -> %s",
@@ -173,6 +234,15 @@ class MagicSurvivalBot:
 
                 time.sleep(self.config.automation.post_tap_delay_sec)
 
+        elif analysis.state == GameState.ULTIMATE_UNLOCK:
+            self.adb.release_joystick()
+            ult = self.ultimate_planner.active_detection.target_ultimate
+            ult_name = ult.name if ult else "Ultimate"
+            logger.info("[ULTIMATE UNLOCKED] Mengonfirmasi aktivasi %s!", ult_name)
+            self.adb.tap_norm(*self.config.ui_regions.ultimate_confirm_button)
+            self.stats.ultimates_unlocked += 1
+            time.sleep(self.config.automation.post_tap_delay_sec * 1.5)
+
         elif analysis.state == GameState.GAME_OVER:
             self.adb.release_joystick()
             if self.config.automation.auto_restart:
@@ -183,6 +253,8 @@ class MagicSurvivalBot:
 
         elif analysis.state == GameState.MAIN_MENU:
             self.adb.release_joystick()
+            # Detect Character (Test Subject) & Class from Main Menu / Subject / Class screens!
+            self._try_detect_subject_and_class(frame)
             if self.config.automation.auto_restart:
                 logger.info("[MAIN_MENU] Menekan tombol Start untuk memulai run baru...")
                 self.adb.tap_norm(*self.config.ui_regions.main_menu_start_button)
@@ -232,14 +304,19 @@ class MagicSurvivalBot:
 
         if self.config.adb.auto_launch_game and self.config.adb.target_package:
             self.adb.launch_app(self.config.adb.target_package)
-            # Give Android ~1.5s to bring Magic Survival to the foreground
             time.sleep(1.5)
 
+        det = self.ultimate_planner.active_detection
+        ult_summary = (
+            f"{det.target_ultimate.name} ({det.target_ultimate.combination})"
+            if det.target_ultimate
+            else "Auto-Deteksi dari Layar"
+        )
         logger.info(
-            "Bot Magic Survival v2 dimulai! Mode=%s | Joystick=%s | AutoStopTermux=%s | DryRun=%s",
+            "Bot Magic Survival v2.1 dimulai! Mode=%s | Joystick=%s | Ultimate=%s | DryRun=%s",
             self.config.gameplay.movement_mode,
             self.config.adb.joystick_mode,
-            self.config.adb.stop_when_return_to_termux,
+            ult_summary,
             self.adb.dry_run,
         )
         logger.info(
@@ -292,10 +369,11 @@ class MagicSurvivalBot:
                 except cv2.error:
                     pass
             logger.info(
-                "Ringkasan sesi: %d frame (%.1f FPS) | %d upgrade dipilih | %d restart | durasi %.1f dtk",
+                "Ringkasan sesi: %d frame (%.1f FPS) | %d upgrade | %d ultimate | %d restart | durasi %.1f dtk",
                 self.stats.frames_processed,
                 self.stats.fps,
                 self.stats.upgrades_picked,
+                self.stats.ultimates_unlocked,
                 self.stats.restarts_triggered,
                 self.stats.elapsed_sec,
             )

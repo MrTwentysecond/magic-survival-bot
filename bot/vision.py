@@ -17,6 +17,7 @@ class GameState(str, Enum):
     PLAYING = "PLAYING"
     LEVEL_UP = "LEVEL_UP"
     CHEST_OR_ARTIFACT = "CHEST_OR_ARTIFACT"
+    ULTIMATE_UNLOCK = "ULTIMATE_UNLOCK"
     GAME_OVER = "GAME_OVER"
     MAIN_MENU = "MAIN_MENU"
     UNKNOWN = "UNKNOWN"
@@ -79,6 +80,26 @@ class VisionAnalyzer:
         y2 = max(y1 + 1, min(h, int(box[3] * h)))
         return frame[y1:y2, x1:x2]
 
+    def is_magic_combination_ready(self, frame: np.ndarray) -> bool:
+        """
+        Check if the top-right Magic Combination star/pentagram icon on the Level Up
+        screen is brightly lit/highlighted (pink/magenta/gold active indicator).
+        """
+        bx, by = self.config.ui_regions.magic_combination_button
+        box = (max(0.0, bx - 0.06), max(0.0, by - 0.04), min(1.0, bx + 0.06), min(1.0, by + 0.04))
+        roi = self.crop_norm(frame, box)
+        if roi.size == 0:
+            return False
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        # Active Magic Combination icon glows vivid pink/magenta/red or gold
+        pink_red = cv2.bitwise_or(
+            cv2.inRange(hsv, np.array([135, 110, 140]), np.array([180, 255, 255])),
+            cv2.inRange(hsv, np.array([0, 110, 140]), np.array([15, 255, 255])),
+        )
+        gold = cv2.inRange(hsv, np.array([16, 120, 150]), np.array([38, 255, 255]))
+        glow_mask = cv2.bitwise_or(pink_red, gold)
+        return float(np.mean(glow_mask > 0)) >= 0.08
+
     def _card_border_strength(self, gray: np.ndarray, box: Tuple[float, float, float, float]) -> float:
         """Measure rectangular border strength of a candidate upgrade card."""
         roi = self.crop_norm(gray, box)
@@ -124,18 +145,21 @@ class VisionAnalyzer:
         banner_upper = banner_text.upper()
         go_upper = game_over_text.upper()
 
-        if any(k in go_upper or k in banner_upper for k in ("GAME OVER", "TEST SUBJECT", "RESULT", "RETRY")):
+        if "ULTIMATE" in banner_upper or "ULTIMATE" in go_upper:
+            return GameState.ULTIMATE_UNLOCK, []
+
+        if any(k in go_upper or k in banner_upper for k in ("GAME OVER", "RESULT", "RETRY")):
             return GameState.GAME_OVER, []
 
         if any(k in banner_upper for k in ("ARTIFACT", "TREASURE", "CHEST", "RELIC", "MERCHANT")):
             scores = [self._card_border_strength(gray, box) for box in ui.upgrade_cards]
             return GameState.CHEST_OR_ARTIFACT, scores
 
-        if any(k in banner_upper for k in ("LEVEL UP", "MAGIC", "CHOOSE", "COMBINATION", "SPECIAL")):
+        if any(k in banner_upper for k in ("LEVEL UP", "MAGIC COMBINATION", "CHOOSE", "COMBINATION", "SPECIAL")):
             scores = [self._card_border_strength(gray, box) for box in ui.upgrade_cards]
             return GameState.LEVEL_UP, scores
 
-        if any(k in banner_upper or k in go_upper for k in ("START", "MAGIC SURVIVAL", "PLAY")):
+        if any(k in banner_upper or k in go_upper for k in ("START", "MAGIC SURVIVAL", "PLAY", "TEST SUBJECT", "CLASS")):
             return GameState.MAIN_MENU, []
 
         # Visual fallback (works even without OCR): check stacked upgrade card borders

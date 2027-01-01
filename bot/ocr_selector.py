@@ -1,4 +1,4 @@
-"""OCR text extraction and build-priority upgrade card selector."""
+"""OCR text extraction and build-priority upgrade card selector (with Ultimate boosting)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from bot.config import BotConfig
+from bot.ultimate_planner import UltimatePlanner
 from bot.vision import GameState, VisionAnalyzer
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ class CardCandidate:
     matched_name: Optional[str]
     score: float
     is_avoided: bool
+    for_ultimate: bool = False
 
 
 @dataclass
@@ -41,11 +43,17 @@ class UpgradeChoice:
 
 
 class OCRUpgradeSelector:
-    """Reads upgrade cards via Tesseract OCR and ranks them against config.json priorities."""
+    """Reads upgrade cards via Tesseract OCR and ranks them against config.json + Ultimate priorities."""
 
-    def __init__(self, config: BotConfig, vision: VisionAnalyzer) -> None:
+    def __init__(
+        self,
+        config: BotConfig,
+        vision: VisionAnalyzer,
+        ultimate_planner: Optional[UltimatePlanner] = None,
+    ) -> None:
         self.config = config
         self.vision = vision
+        self.ultimate_planner = ultimate_planner
         self.tesseract_available = (
             config.build.ocr_enabled
             and pytesseract is not None
@@ -66,7 +74,6 @@ class OCRUpgradeSelector:
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
         upscaled = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
         blur = cv2.GaussianBlur(upscaled, (3, 3), 0)
-        # Magic Survival has light text on dark cards -> invert after Otsu threshold
         _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         if float(np.mean(thresh)) < 127.0:
             thresh = cv2.bitwise_not(thresh)
@@ -89,9 +96,13 @@ class OCRUpgradeSelector:
             return ""
         return self.clean_text(text)
 
+    def read_subject_class_text(self, frame: np.ndarray) -> str:
+        """Read OCR text from the screen region where Character (Test Subject) & Class appear."""
+        return self.read_region_text(frame, self.config.ui_regions.subject_class_ocr_region)
+
     @staticmethod
     def clean_text(text: str) -> str:
-        cleaned = re.sub(r"[^A-Za-z0-9'\s\-+]", " ", text)
+        cleaned = re.sub(r"[^A-Za-z0-9'\s\-+:]", " ", text)
         return re.sub(r"\s+", " ", cleaned).strip()
 
     def _best_match(
@@ -106,12 +117,10 @@ class OCRUpgradeSelector:
             return None, -1, 0.0
 
         text_low = text.lower()
-        # 1. Exact substring match (strongest signal, preserves priority ordering)
         for idx, name in enumerate(targets):
             if name.lower() in text_low:
                 return name, idx, 1.0
 
-        # 2. Fuzzy match line-by-line / n-gram windows against target names
         cutoff = self.config.build.fuzzy_match_cutoff
         words = text_low.split()
         windows = [text_low]
@@ -128,18 +137,42 @@ class OCRUpgradeSelector:
                     best_hit = (name, idx, ratio)
         return best_hit
 
+    def _effective_magic_priorities(self) -> Tuple[List[str], List[str], List[str]]:
+        """
+        Build the effective magic priority list and avoid list, automatically elevating
+        skills required for the detected Ultimate and un-avoiding required ingredients.
+        """
+        ult_boost: List[str] = (
+            self.ultimate_planner.get_dynamic_priority_boost()
+            if self.ultimate_planner is not None
+            else []
+        )
+        ult_low = {s.lower() for s in ult_boost}
+
+        merged: List[str] = list(ult_boost)
+        for item in self.config.build.magic_priority:
+            if item.lower() not in ult_low:
+                merged.append(item)
+
+        effective_avoid = [
+            item for item in self.config.build.avoid_list if item.lower() not in ult_low
+        ]
+        return ult_boost, merged, effective_avoid
+
     def score_card_texts(
         self,
         card_texts: Sequence[str],
         state: GameState,
     ) -> UpgradeChoice:
-        """Choose the best card index from extracted card texts based on config.json."""
-        priority_list = (
-            self.config.build.artifact_priority
-            if state == GameState.CHEST_OR_ARTIFACT
-            else self.config.build.magic_priority
-        )
-        avoid_list = self.config.build.avoid_list
+        """Choose the best card index from extracted card texts based on Ultimate + config.json."""
+        if state == GameState.CHEST_OR_ARTIFACT:
+            ult_boost: List[str] = []
+            priority_list = list(self.config.build.artifact_priority)
+            avoid_list = list(self.config.build.avoid_list)
+        else:
+            ult_boost, priority_list, avoid_list = self._effective_magic_priorities()
+
+        ult_low = {s.lower() for s in ult_boost}
         cards = self.config.ui_regions.upgrade_cards
 
         candidates: List[CardCandidate] = []
@@ -150,13 +183,15 @@ class OCRUpgradeSelector:
             is_avoided = avoid_name is not None and avoid_ratio >= 0.72
 
             match_name, p_idx, ratio = self._best_match(raw_text, priority_list)
-            if is_avoided:
+            for_ultimate = bool(match_name and match_name.lower() in ult_low)
+
+            if is_avoided and not for_ultimate:
                 score = -100.0
                 matched = avoid_name
             elif match_name is not None:
-                # Earlier items in config priority list earn much higher scores
                 rank_score = (total_priorities - p_idx) * 10.0
-                score = rank_score + ratio * 5.0
+                ult_bonus = 500.0 if for_ultimate else 0.0
+                score = ult_bonus + rank_score + ratio * 5.0
                 matched = match_name
             else:
                 score = 0.0
@@ -168,16 +203,20 @@ class OCRUpgradeSelector:
                     raw_text=raw_text,
                     matched_name=matched,
                     score=score,
-                    is_avoided=is_avoided,
+                    is_avoided=is_avoided and not for_ultimate,
+                    for_ultimate=for_ultimate,
                 )
             )
 
         best = max(candidates, key=lambda c: c.score) if candidates else None
         if best is not None and best.score > 0:
             chosen_idx = best.index
-            reason = f"prioritas '{best.matched_name}' (skor={best.score:.1f})"
+            if best.for_ultimate and self.ultimate_planner and self.ultimate_planner.active_detection.target_ultimate:
+                ult_name = self.ultimate_planner.active_detection.target_ultimate.name
+                reason = f"target Ultimate [{ult_name}] -> '{best.matched_name}' (skor={best.score:.1f})"
+            else:
+                reason = f"prioritas '{best.matched_name}' (skor={best.score:.1f})"
         else:
-            # Prefer a non-avoided fallback card if possible
             non_avoided = [c for c in candidates if not c.is_avoided]
             fallback_idx = max(0, min(len(cards) - 1, self.config.build.fallback_card_index))
             if non_avoided:
@@ -201,7 +240,6 @@ class OCRUpgradeSelector:
         """Read all upgrade cards on screen and return the chosen card and tap coordinates."""
         card_texts: List[str] = []
         for box in self.config.ui_regions.upgrade_cards:
-            # Focus OCR on the upper ~55% of each card where the spell/artifact title sits
             title_box = (
                 box[0],
                 box[1],

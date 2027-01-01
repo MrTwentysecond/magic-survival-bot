@@ -122,6 +122,16 @@
       "Shield"
     ]
   },
+  "ultimate": {
+    "enabled": true,
+    "auto_detect_from_screen": true,
+    "subject": "auto",
+    "class_name": "auto",
+    "preferred_ultimate": "",
+    "auto_prioritize_overmind_dem": false,
+    "auto_trigger_combination_button": true,
+    "custom_recipes": []
+  },
   "automation": {
     "auto_pick_upgrade": true,
     "auto_restart": true,
@@ -139,10 +149,12 @@
     ],
     "magic_combination_button": [0.76, 0.14],
     "chest_confirm_button": [0.50, 0.84],
+    "ultimate_confirm_button": [0.50, 0.82],
     "game_over_confirm_button": [0.50, 0.84],
     "main_menu_start_button": [0.50, 0.82],
     "pause_resume_button": [0.50, 0.48],
     "status_banner_region": [0.12, 0.08, 0.88, 0.22],
-    "game_over_region": [0.15, 0.15, 0.85, 0.36]
+    "game_over_region": [0.15, 0.15, 0.85, 0.36],
+    "subject_class_ocr_region": [0.06, 0.10, 0.94, 0.78]
   }
 }

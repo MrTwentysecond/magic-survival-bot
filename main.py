@@ -9,12 +9,12 @@ import sys
 
 from bot.adb_controller import ADBController, ADBError
 from bot.config import BotConfig
-from bot.runner import MagicSurvivalBot
+from bot.runner import MagicSurvivalBot, build_ultimate_planner
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Magic Survival Auto-Bot v2 untuk HP Android (ADB + OpenCV Real-Time)",
+        description="Magic Survival Auto-Bot v2.1 untuk HP Android (ADB + OpenCV + Ultimate Planner)",
     )
     parser.add_argument(
         "--config",
@@ -42,6 +42,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["motionevent", "swipe"],
         default=None,
         help="Override mode joystick: 'motionevent' (halus/real-time) atau 'swipe' (fallback)",
+    )
+    parser.add_argument(
+        "--subject",
+        default="",
+        help="Override Character / Test Subject (contoh: Summoner, Shaman, Electromancer, atau 'auto')",
+    )
+    parser.add_argument(
+        "--class",
+        dest="class_name",
+        default="",
+        help="Override Class yang digunakan (contoh: Summoner, Shaman, Electromancer, atau 'auto')",
+    )
+    parser.add_argument(
+        "--ultimate",
+        default="",
+        help="Pilih Ultimate spesifik jika Character+Class punya 2 opsi (contoh: 'Aura Blade' atau 'Valkyrie')",
+    )
+    parser.add_argument(
+        "--list-ultimates",
+        action="store_true",
+        help="Tampilkan daftar lengkap 28 Ultimate Magic beserta syarat Character, Class, dan Kombinasi lalu keluar",
     )
     parser.add_argument(
         "--no-auto-launch",
@@ -86,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         logging.error("Gagal memuat config '%s': %s", args.config, exc)
         return 1
 
+    if args.list_ultimates:
+        planner = build_ultimate_planner(config)
+        print(planner.format_catalog())
+        return 0
+
     if args.device:
         config.adb.device_serial = args.device
     if args.wireless:
@@ -94,6 +120,12 @@ def main(argv: list[str] | None = None) -> int:
         config.gameplay.movement_mode = args.mode
     if args.joystick_mode:
         config.adb.joystick_mode = args.joystick_mode
+    if args.subject:
+        config.ultimate.subject = args.subject
+    if args.class_name:
+        config.ultimate.class_name = args.class_name
+    if args.ultimate:
+        config.ultimate.preferred_ultimate = args.ultimate
     if args.no_auto_launch:
         config.adb.auto_launch_game = False
     if args.save_debug:
