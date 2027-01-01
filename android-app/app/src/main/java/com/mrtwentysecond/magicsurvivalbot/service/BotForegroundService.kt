@@ -71,6 +71,8 @@ class BotForegroundService : Service() {
     @Volatile
     private var botRunning = false
     private var frameCount = 0
+    private var freshFrameCount = 0
+    private var lastFreshFrameMs = 0L
     private var upgradesPicked = 0
     private var lastValidBitmap: Bitmap? = null
 
@@ -108,6 +110,7 @@ class BotForegroundService : Service() {
         setupOverlay()
 
         isServiceRunning = true
+        lastFreshFrameMs = System.currentTimeMillis()
 
         if (config.autoLaunchGame) {
             launchMagicSurvival()
@@ -147,7 +150,7 @@ class BotForegroundService : Service() {
         )
 
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MS AutoBot v1.1 Aktif (100% Offline)")
+            .setContentTitle("MS AutoBot v1.2 Aktif (100% Offline)")
             .setContentText("Ketuk ■ pada tombol melayang atau Hentikan untuk berhenti.")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
@@ -248,6 +251,7 @@ class BotForegroundService : Service() {
                     overlay?.updateStatus("JEDA", "Ketuk ▶ untuk lanjut", false)
                 } else {
                     navigator.reset()
+                    lastFreshFrameMs = System.currentTimeMillis()
                     overlay?.updateStatus("AKTIF", ultimateTag(), true)
                 }
             },
@@ -273,14 +277,19 @@ class BotForegroundService : Service() {
         return if (u != null) "Ult: ${u.name}" else "Strategi: ${config.upgradeStrategy}"
     }
 
-    private fun captureLatestBitmap(): Bitmap? {
-        val reader = imageReader ?: return null
+    private fun captureLatestBitmap(): Pair<Bitmap?, Boolean> {
+        val reader = imageReader ?: return null to false
         val image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
             null
-        } ?: return lastValidBitmap?.let {
-            if (!it.isRecycled) it.copy(Bitmap.Config.ARGB_8888, false) else null
+        }
+
+        if (image == null) {
+            val cached = lastValidBitmap?.let {
+                if (!it.isRecycled) it.copy(Bitmap.Config.ARGB_8888, false) else null
+            }
+            return cached to false
         }
 
         return try {
@@ -304,9 +313,11 @@ class BotForegroundService : Service() {
             }
             lastValidBitmap?.recycle()
             lastValidBitmap = clean.copy(Bitmap.Config.ARGB_8888, false)
-            clean
+            freshFrameCount++
+            lastFreshFrameMs = System.currentTimeMillis()
+            clean to true
         } catch (_: Exception) {
-            null
+            null to false
         } finally {
             image.close()
         }
@@ -333,9 +344,15 @@ class BotForegroundService : Service() {
                     continue
                 }
 
-                val bmp = captureLatestBitmap()
-                if (bmp == null) {
-                    delay(50L)
+                val (bmp, isFresh) = captureLatestBitmap()
+                val staleMs = System.currentTimeMillis() - lastFreshFrameMs
+                if (bmp == null || (!isFresh && staleMs > 2800L)) {
+                    bmp?.recycle()
+                    acc.releaseJoystick()
+                    if (staleMs > 2800L) {
+                        overlay?.updateStatus("LAYAR BEKU", "Stop ■ lalu Aktifkan ulang (Seluruh Layar)", false)
+                    }
+                    delay(200L)
                     continue
                 }
 
@@ -357,7 +374,6 @@ class BotForegroundService : Service() {
     private suspend fun processFrame(bmp: Bitmap, acc: BotAccessibilityService) {
         frameCount++
 
-        // Fast non-blocking OCR check only every 22 frames (~2s) with strict 550ms timeout!
         var bannerText = ""
         var gameOverText = ""
         if (frameCount % 22 == 1) {
@@ -391,8 +407,7 @@ class BotForegroundService : Service() {
                     angleRad = decision.angleRad,
                     config = config,
                     screenW = screenW,
-                    screenH = screenH,
-                    durationMs = max(95L, config.loopIntervalMs + 30L)
+                    screenH = screenH
                 )
                 if (frameCount % 4 == 0) {
                     val hpPct = (advisor.stats.hpRatio * 100f).roundToInt()
@@ -402,7 +417,7 @@ class BotForegroundService : Service() {
                         decision.sweepingOrbs -> "AMBIL ORB"
                         else -> "AKTIF"
                     }
-                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size}"
+                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size} ${acc.gestureStatusTag()}"
                     overlay?.updateStatus(title, sub, true)
                 }
             }
@@ -435,7 +450,7 @@ class BotForegroundService : Service() {
                         overlay?.updateStatus("KOMBO!", "Membuka Magic Combination", true)
                         acc.tapNorm(config.magicCombinationButtonX, config.magicCombinationButtonY, screenW, screenH)
                         delay(520L)
-                        extraBmp = captureLatestBitmap()
+                        extraBmp = captureLatestBitmap().first
                         if (extraBmp != null) targetBmp = extraBmp
                     }
 

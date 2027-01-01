@@ -106,37 +106,34 @@ class VisionEngine(private var config: BotConfig) {
     }
 
     /**
-     * Read the bright green/yellow-white horizontal HP bar directly beneath the character sprite.
+     * Read the bright green or yellow-green horizontal HP bar directly beneath the character sprite.
      * Returns 0.0..1.0 if visible, or null if occluded by spells.
      */
     private fun readHeroHpBar(pixels: IntArray, w: Int, h: Int): Float? {
-        val xStart = (0.465f * w).toInt().coerceIn(0, w - 1)
-        val xEnd = (0.535f * w).toInt().coerceIn(xStart + 4, w - 1)
-        val yStart = (0.520f * h).toInt().coerceIn(0, h - 1)
+        val xStart = (0.472f * w).toInt().coerceIn(0, w - 1)
+        val xEnd = (0.528f * w).toInt().coerceIn(xStart + 4, w - 1)
+        val yStart = (0.518f * h).toInt().coerceIn(0, h - 1)
         val yEnd = (0.542f * h).toInt().coerceIn(yStart + 1, h - 1)
 
-        var bestRow = -1
         var bestLitCount = 0
         for (y in yStart..yEnd) {
             val row = y * w
             var lit = 0
             for (x in xStart..xEnd) {
                 val c = pixels[row + x]
-                val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                // HP bar is bright pale-yellow/green (high R & G, moderate B)
-                if (g >= 175 && r >= 140 && g >= b + 20) {
+                // Matches both bright emerald green (full HP) and yellow-green HP bar
+                if (g >= 155 && (g - b) >= 35) {
                     lit++
                 }
             }
             if (lit > bestLitCount) {
                 bestLitCount = lit
-                bestRow = y
             }
         }
 
-        if (bestRow < 0 || bestLitCount < 4) return null
+        if (bestLitCount < 3) return null
         val barWidth = max(1f, (xEnd - xStart) * 0.72f)
         return (bestLitCount.toFloat() / barWidth).coerceIn(0.08f, 1.0f)
     }
@@ -350,6 +347,7 @@ class VisionEngine(private var config: BotConfig) {
 
         var totalSampled = 0
         var totalVeryDark = 0
+        var totalLumaSum = 0.0
 
         for (y in topCut until bottomCut step step) {
             val dy = y - py
@@ -367,6 +365,7 @@ class VisionEngine(private var config: BotConfig) {
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
+                totalLumaSum += (0.299 * r + 0.587 * g + 0.114 * b)
 
                 val maxC = max(r, max(g, b))
                 val minC = min(r, min(g, b))
@@ -375,7 +374,7 @@ class VisionEngine(private var config: BotConfig) {
                 val gx = min(gridCols - 1, (x * invW).toInt())
                 val idx = gridRowOffset + gx
 
-                // 1. Check Enemy Bullets / Lasers (blazing white core with crimson-red edge within 4px!)
+                // 1. Enemy Bullets / Lasers (blazing white core with crimson-red halo within 4px!)
                 if (r >= 230 && g >= 210 && b >= 210) {
                     if (hasCrimsonNeighbor(pixels, w, h, x, y)) {
                         bulletHits[idx]++
@@ -385,9 +384,8 @@ class VisionEngine(private var config: BotConfig) {
                     }
                 }
 
-                // 2. Check Mana Orbs & Runes (Blue, Gold/Orange, Pink/Magenta, Green Healing)
+                // 2. Mana Orbs & Runes (Blue, Gold/Orange, Pink/Magenta, Green Healing)
                 if (maxC >= 150 && delta >= 65) {
-                    // Blue / Cyan mana orb
                     if (b >= 180 && b - r >= 65 && g >= 115) {
                         orbHits[idx]++
                         orbWeightSum[idx] += 1.2f
@@ -395,7 +393,6 @@ class VisionEngine(private var config: BotConfig) {
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    // Gold / Orange mana orb or chest
                     if (r >= 195 && g >= 135 && b <= 95 && r - b >= 110) {
                         orbHits[idx]++
                         orbWeightSum[idx] += 2.2f
@@ -403,7 +400,6 @@ class VisionEngine(private var config: BotConfig) {
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    // Bright Pink / Magenta high-value mana orb
                     if (r >= 195 && b >= 190 && g <= 145 && min(r, b) - g >= 58) {
                         orbHits[idx]++
                         orbWeightSum[idx] += 1.7f
@@ -411,7 +407,6 @@ class VisionEngine(private var config: BotConfig) {
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    // Emerald Green healing/mana rune
                     if (g >= 175 && g - r >= 55 && g - b >= 55) {
                         orbHits[idx]++
                         orbHealHits[idx]++
@@ -422,7 +417,7 @@ class VisionEngine(private var config: BotConfig) {
                     }
                 }
 
-                // 3. Check Vivid Red / Crimson enemy core or expanding red warning ring
+                // 3. Vivid Red / Crimson enemy core or expanding red warning ring
                 if (r >= 150 && r - g >= 75 && r - b >= 75 && g <= 95 && b <= 105) {
                     redHits[idx]++
                     enemySumX[idx] += x.toFloat()
@@ -430,8 +425,8 @@ class VisionEngine(private var config: BotConfig) {
                     continue
                 }
 
-                // 4. Jet-black enemy body silhouette (only validated if red core is nearby!)
-                if (maxC <= 18 && delta <= 12) {
+                // 4. Jet-black enemy body silhouette (early-game black blobs + late-game swarms)
+                if (maxC <= 26 && delta <= 18) {
                     totalVeryDark++
                     darkHits[idx]++
                     enemySumX[idx] += x.toFloat()
@@ -440,11 +435,14 @@ class VisionEngine(private var config: BotConfig) {
             }
         }
 
-        // Guard against full-black transition/loading frames (prevents E:716!)
-        if (totalSampled > 0 && (totalVeryDark.toFloat() / totalSampled.toFloat()) > 0.55f) {
+        val meanLuma = if (totalSampled > 0) (totalLumaSum / totalSampled).toFloat() else 0f
+        val darkFrac = if (totalSampled > 0) totalVeryDark.toFloat() / totalSampled.toFloat() else 1f
+        // Guard against full-black transition/loading screens (prevents E:716!)
+        if (darkFrac > 0.45f || meanLuma < 24f) {
             return ScanResult(emptyList(), emptyList(), emptyList())
         }
 
+        val allowPureBlackEnemies = meanLuma >= 42f
         val enemies = ArrayList<DetectedCluster>(32)
         val bullets = ArrayList<DetectedCluster>(24)
         val orbs = ArrayList<DetectedCluster>(32)
@@ -454,7 +452,6 @@ class VisionEngine(private var config: BotConfig) {
             for (gx in 0 until gridCols) {
                 val i = rowOff + gx
 
-                // Bullets / Lasers (highest urgency!)
                 val bCnt = bulletHits[i]
                 if (bCnt >= 2) {
                     val cx = bulletSumX[i] / bCnt
@@ -464,17 +461,18 @@ class VisionEngine(private var config: BotConfig) {
                     bullets.add(DetectedCluster(cx, cy, dist, wgt, bCnt))
                 }
 
-                // Enemies: MUST have red core in this cell or immediate neighbor (eliminates dark floor false positives!)
                 val rCnt = redHits[i]
                 val dCnt = darkHits[i]
-                val hasNearbyRed = rCnt >= 2 || (dCnt >= 18 && hasNeighborRed(redHits, gridCols, gridRows, gx, gy))
-                if (hasNearbyRed) {
+                val isEnemy = rCnt >= 2 ||
+                    (allowPureBlackEnemies && dCnt in 6..75) ||
+                    (dCnt >= 16 && hasNeighborRed(redHits, gridCols, gridRows, gx, gy))
+
+                if (isEnemy) {
                     val totalCnt = rCnt + dCnt
                     if (totalCnt > 0) {
                         val cx = enemySumX[i] / totalCnt
                         val cy = enemySumY[i] / totalCnt
                         val dist = hypot(cx - px, cy - py)
-                        // Thin bright red lines with zero dark body near player are warning rings -> treat as bullet/hazard!
                         if (rCnt >= 5 && dCnt <= 2 && dist < min(w, h) * 0.45f) {
                             bullets.add(DetectedCluster(cx, cy, dist, 2.0f, rCnt))
                         } else {
@@ -484,7 +482,6 @@ class VisionEngine(private var config: BotConfig) {
                     }
                 }
 
-                // Mana Orbs (reject giant spell flashes > 38 hits in one cell)
                 val oCnt = orbHits[i]
                 if (oCnt in 2..38) {
                     val cx = orbSumX[i] / oCnt

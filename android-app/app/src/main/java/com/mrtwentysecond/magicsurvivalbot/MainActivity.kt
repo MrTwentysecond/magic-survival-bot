@@ -240,7 +240,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpm.createScreenCaptureIntent(
+                    android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                )
+            } else {
+                mpm.createScreenCaptureIntent()
+            }
+            projectionLauncher.launch(captureIntent)
         }
 
         val spinnerListener = object : AdapterView.OnItemSelectedListener {

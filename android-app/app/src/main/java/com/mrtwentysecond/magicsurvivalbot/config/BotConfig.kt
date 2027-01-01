@@ -26,7 +26,7 @@ data class BotConfig(
     val playerCenterX: Float = 0.50f,
     val playerCenterY: Float = 0.50f,
     val joystickAnchorX: Float = 0.50f,
-    val joystickAnchorY: Float = 0.84f,
+    val joystickAnchorY: Float = 0.74f,
     val joystickRadiusRatio: Float = 0.16f,
     val steeringSmoothing: Float = 0.72f,
     val dangerRadiusRatio: Float = 0.27f,
