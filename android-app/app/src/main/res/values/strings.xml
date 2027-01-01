@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">MS AutoBot</string>
+    <string name="accessibility_service_label">Magic Survival AutoBot</string>
+    <string name="accessibility_service_description">Menggerakkan joystick virtual dan memilih kartu upgrade di Magic Survival secara 100% offline. Bot otomatis melepas sentuhan saat Anda keluar dari game.</string>
+</resources>

@@ -1,0 +1,337 @@
+package com.mrtwentysecond.magicsurvivalbot
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.mrtwentysecond.magicsurvivalbot.config.BotConfig
+import com.mrtwentysecond.magicsurvivalbot.core.UltimatePlanner
+import com.mrtwentysecond.magicsurvivalbot.databinding.ActivityMainBinding
+import com.mrtwentysecond.magicsurvivalbot.service.BotAccessibilityService
+import com.mrtwentysecond.magicsurvivalbot.service.BotForegroundService
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var config: BotConfig
+    private var suppressListeners = false
+
+    private val moveModes = listOf("hybrid", "cv_only", "kiting_only")
+    private val kitingPatterns = listOf("circle", "figure8")
+    private var currentUltimateOptions: List<String> = listOf("Otomatis")
+
+    private val projectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val intent = Intent(this, BotForegroundService::class.java).apply {
+                action = BotForegroundService.ACTION_START
+                putExtra(BotForegroundService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(BotForegroundService.EXTRA_RESULT_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(this, intent)
+            Toast.makeText(this, "Floating Bot aktif!", Toast.LENGTH_SHORT).show()
+            updateStatusUI()
+        } else {
+            Toast.makeText(this, "Izin rekam layar dibatalkan.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional on Android 13+ */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        config = BotConfig.load(this)
+        setupSpinners()
+        bindConfigToUi()
+        setupListeners()
+        requestNotificationPermissionIfNeeded()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateStatusUI()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun setupSpinners() {
+        binding.spinnerSubject.adapter = simpleAdapter(UltimatePlanner.ALL_SUBJECTS)
+        binding.spinnerClass.adapter = simpleAdapter(UltimatePlanner.ALL_CLASSES)
+        binding.spinnerMoveMode.adapter = simpleAdapter(moveModes)
+        binding.spinnerKiting.adapter = simpleAdapter(kitingPatterns)
+    }
+
+    private fun simpleAdapter(items: List<String>): ArrayAdapter<String> =
+        ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+
+    private fun bindConfigToUi() {
+        suppressListeners = true
+
+        val subjIdx = UltimatePlanner.ALL_SUBJECTS.indexOfFirst { it.equals(config.subject, true) }.coerceAtLeast(0)
+        val clsIdx = UltimatePlanner.ALL_CLASSES.indexOfFirst { it.equals(config.className, true) }.coerceAtLeast(0)
+        binding.spinnerSubject.setSelection(subjIdx)
+        binding.spinnerClass.setSelection(clsIdx)
+
+        refreshUltimateOptions(config.subject, config.className, config.preferredUltimate)
+
+        binding.switchOvermindDem.isChecked = config.autoPrioritizeOvermindDem
+        binding.switchAutoComboBtn.isChecked = config.autoTriggerCombinationButton
+
+        binding.spinnerMoveMode.setSelection(moveModes.indexOf(config.movementMode).coerceAtLeast(0))
+        binding.spinnerKiting.setSelection(kitingPatterns.indexOf(config.kitingPattern).coerceAtLeast(0))
+
+        binding.switchAutoPick.isChecked = config.autoPickUpgrade
+        binding.switchAutoRestart.isChecked = config.autoRestart
+        binding.switchAutoLaunch.isChecked = config.autoLaunchGame
+        binding.switchPauseOutside.isChecked = config.pauseOutsideGame
+
+        binding.etConfigJson.setText(config.toJsonString())
+        suppressListeners = false
+    }
+
+    private fun refreshUltimateOptions(subject: String, className: String, preferred: String) {
+        val planner = UltimatePlanner(
+            enabled = true,
+            configuredSubject = subject,
+            configuredClass = className,
+            preferredUltimate = preferred
+        )
+        val det = planner.activeDetection
+        val names = det.availableUltimates.map { it.name }
+        currentUltimateOptions = if (names.isEmpty()) listOf("Otomatis") else names
+        binding.spinnerUltimate.adapter = simpleAdapter(currentUltimateOptions)
+
+        val prefIdx = currentUltimateOptions.indexOfFirst { it.equals(preferred, true) }.coerceAtLeast(0)
+        binding.spinnerUltimate.setSelection(prefIdx)
+
+        binding.tvUltimateSummary.text = when {
+            subject.equals("auto", true) || className.equals("auto", true) ->
+                "Mode Auto: bot akan mendeteksi Character & Class langsung dari layar menu game."
+            det.targetUltimate != null -> {
+                val u = det.targetUltimate
+                "Target Ultimate: ${u.name}\nKombinasi: ${u.combination}\nBahan: ${u.primaryMagic} (${u.primaryAttribute}) + ${u.secondaryMagic} (${u.secondaryAttribute})"
+            }
+            else -> det.statusMessage
+        }
+    }
+
+    private fun setupListeners() {
+        binding.btnGrantAcc.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        binding.btnGrantOverlay.setOnClickListener {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        }
+
+        binding.btnStartStopBot.setOnClickListener {
+            if (BotForegroundService.isServiceRunning) {
+                val stopIntent = Intent(this, BotForegroundService::class.java).apply {
+                    action = BotForegroundService.ACTION_STOP
+                }
+                startService(stopIntent)
+                Toast.makeText(this, "Bot dihentikan.", Toast.LENGTH_SHORT).show()
+                binding.btnStartStopBot.postDelayed({ updateStatusUI() }, 300)
+                return@setOnClickListener
+            }
+
+            if (!BotAccessibilityService.isConnected()) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan dulu Izin Aksesibilitas untuk 'Magic Survival AutoBot'.",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                return@setOnClickListener
+            }
+
+            if (!Settings.canDrawOverlays(this)) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan dulu Izin Tombol Melayang (Draw over other apps).",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                )
+                return@setOnClickListener
+            }
+
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        }
+
+        val spinnerListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                if (suppressListeners) return
+                val subject = UltimatePlanner.ALL_SUBJECTS[binding.spinnerSubject.selectedItemPosition]
+                val cls = UltimatePlanner.ALL_CLASSES[binding.spinnerClass.selectedItemPosition]
+                val prevPref = if (parent === binding.spinnerUltimate) {
+                    currentUltimateOptions.getOrElse(pos) { "" }
+                } else {
+                    ""
+                }
+                if (parent === binding.spinnerSubject || parent === binding.spinnerClass) {
+                    suppressListeners = true
+                    refreshUltimateOptions(subject, cls, prevPref)
+                    suppressListeners = false
+                }
+                persistQuickControls()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.spinnerSubject.onItemSelectedListener = spinnerListener
+        binding.spinnerClass.onItemSelectedListener = spinnerListener
+        binding.spinnerUltimate.onItemSelectedListener = spinnerListener
+        binding.spinnerMoveMode.onItemSelectedListener = spinnerListener
+        binding.spinnerKiting.onItemSelectedListener = spinnerListener
+
+        val switchListener = { _: View, _: Boolean ->
+            if (!suppressListeners) persistQuickControls()
+        }
+        binding.switchOvermindDem.setOnCheckedChangeListener(switchListener)
+        binding.switchAutoComboBtn.setOnCheckedChangeListener(switchListener)
+        binding.switchAutoPick.setOnCheckedChangeListener(switchListener)
+        binding.switchAutoRestart.setOnCheckedChangeListener(switchListener)
+        binding.switchAutoLaunch.setOnCheckedChangeListener(switchListener)
+        binding.switchPauseOutside.setOnCheckedChangeListener(switchListener)
+
+        binding.btnSaveJson.setOnClickListener {
+            try {
+                val parsed = BotConfig.fromJsonString(binding.etConfigJson.text.toString())
+                config = parsed
+                BotConfig.save(this, config)
+                bindConfigToUi()
+                notifyServiceReload()
+                Toast.makeText(this, "Config JSON berhasil disimpan!", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Format JSON tidak valid: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        binding.btnResetJson.setOnClickListener {
+            config = BotConfig()
+            BotConfig.save(this, config)
+            bindConfigToUi()
+            notifyServiceReload()
+            Toast.makeText(this, "Config dikembalikan ke default.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun persistQuickControls() {
+        val subj = UltimatePlanner.ALL_SUBJECTS[binding.spinnerSubject.selectedItemPosition]
+        val cls = UltimatePlanner.ALL_CLASSES[binding.spinnerClass.selectedItemPosition]
+        val ultRaw = currentUltimateOptions.getOrElse(binding.spinnerUltimate.selectedItemPosition) { "" }
+        val prefUlt = if (ultRaw == "Otomatis") "" else ultRaw
+
+        config = config.copy(
+            subject = subj,
+            className = cls,
+            preferredUltimate = prefUlt,
+            autoPrioritizeOvermindDem = binding.switchOvermindDem.isChecked,
+            autoTriggerCombinationButton = binding.switchAutoComboBtn.isChecked,
+            movementMode = moveModes[binding.spinnerMoveMode.selectedItemPosition],
+            kitingPattern = kitingPatterns[binding.spinnerKiting.selectedItemPosition],
+            autoPickUpgrade = binding.switchAutoPick.isChecked,
+            autoRestart = binding.switchAutoRestart.isChecked,
+            autoLaunchGame = binding.switchAutoLaunch.isChecked,
+            pauseOutsideGame = binding.switchPauseOutside.isChecked
+        )
+        BotConfig.save(this, config)
+        binding.etConfigJson.setText(config.toJsonString())
+        refreshUltimateSummaryOnly()
+        notifyServiceReload()
+    }
+
+    private fun refreshUltimateSummaryOnly() {
+        val planner = UltimatePlanner(
+            enabled = true,
+            configuredSubject = config.subject,
+            configuredClass = config.className,
+            preferredUltimate = config.preferredUltimate
+        )
+        val det = planner.activeDetection
+        binding.tvUltimateSummary.text = when {
+            config.subject.equals("auto", true) || config.className.equals("auto", true) ->
+                "Mode Auto: bot akan mendeteksi Character & Class langsung dari layar menu game."
+            det.targetUltimate != null -> {
+                val u = det.targetUltimate
+                "Target Ultimate: ${u.name}\nKombinasi: ${u.combination}\nBahan: ${u.primaryMagic} (${u.primaryAttribute}) + ${u.secondaryMagic} (${u.secondaryAttribute})"
+            }
+            else -> det.statusMessage
+        }
+    }
+
+    private fun notifyServiceReload() {
+        if (BotForegroundService.isServiceRunning) {
+            val reload = Intent(this, BotForegroundService::class.java).apply {
+                action = BotForegroundService.ACTION_RELOAD_CONFIG
+            }
+            startService(reload)
+        }
+    }
+
+    private fun updateStatusUI() {
+        val accOk = BotAccessibilityService.isConnected()
+        val ovOk = Settings.canDrawOverlays(this)
+        val running = BotForegroundService.isServiceRunning
+
+        binding.tvAccStatus.text = if (accOk) "Aksesibilitas: AKTIF ✓" else "Aksesibilitas: BELUM AKTIF"
+        binding.tvAccStatus.setTextColor(
+            ContextCompat.getColor(this, if (accOk) R.color.accent_emerald else R.color.accent_amber)
+        )
+
+        binding.tvOverlayStatusPerm.text = if (ovOk) "Tombol Melayang: AKTIF ✓" else "Tombol Melayang: BELUM AKTIF"
+        binding.tvOverlayStatusPerm.setTextColor(
+            ContextCompat.getColor(this, if (ovOk) R.color.accent_emerald else R.color.accent_amber)
+        )
+
+        binding.tvServiceBadge.text = if (running) "AKTIF" else "SIAP"
+        binding.tvServiceBadge.setTextColor(
+            ContextCompat.getColor(this, if (running) R.color.accent_emerald else R.color.accent_cyan)
+        )
+
+        if (running) {
+            binding.btnStartStopBot.text = "Hentikan Floating Bot"
+            binding.btnStartStopBot.setBackgroundColor(ContextCompat.getColor(this, R.color.accent_red))
+            binding.btnStartStopBot.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        } else {
+            binding.btnStartStopBot.text = "Aktifkan Floating Bot & Buka Game"
+            binding.btnStartStopBot.setBackgroundColor(ContextCompat.getColor(this, R.color.accent_emerald))
+            binding.btnStartStopBot.setTextColor(ContextCompat.getColor(this, R.color.bg_dark))
+        }
+    }
+}

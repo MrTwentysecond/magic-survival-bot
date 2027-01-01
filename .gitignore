@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 debug_frames/
 calibration_preview.png
+android-app/.gradle/
+android-app/local.properties
+android-app/app/build/
+android-app/build/
