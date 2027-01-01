@@ -32,6 +32,7 @@ import com.mrtwentysecond.magicsurvivalbot.core.HeroStatAdvisor
 import com.mrtwentysecond.magicsurvivalbot.core.MapInfo
 import com.mrtwentysecond.magicsurvivalbot.core.MapProfile
 import com.mrtwentysecond.magicsurvivalbot.core.Navigator
+import com.mrtwentysecond.magicsurvivalbot.core.OcrBlock
 import com.mrtwentysecond.magicsurvivalbot.core.UltimatePlanner
 import com.mrtwentysecond.magicsurvivalbot.core.UpgradeSelector
 import com.mrtwentysecond.magicsurvivalbot.core.VisionEngine
@@ -80,6 +81,10 @@ class BotForegroundService : Service() {
     private var activeMap: MapInfo? = null
     private var mapSwipeCount = 0
     private var lastMapActionMs = 0L
+    private var staticFrameStreak = 0
+    private var lastOcrMs = 0L
+    private var subjectClassScrolls = 0
+    private var lastMenuActionMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -156,7 +161,7 @@ class BotForegroundService : Service() {
         )
 
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MS AutoBot v1.3 Aktif (100% Offline)")
+            .setContentTitle("MS AutoBot v1.4 Aktif (100% Offline)")
             .setContentText("Ketuk ■ pada tombol melayang atau Hentikan untuk berhenti.")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
@@ -388,24 +393,41 @@ class BotForegroundService : Service() {
 
     private suspend fun processFrame(bmp: Bitmap, acc: BotAccessibilityService) {
         frameCount++
+        val nowMs = System.currentTimeMillis()
+        val overlayBounds = overlay?.getBoundsNorm(screenW, screenH)
 
-        var bannerText = ""
-        var gameOverText = ""
-        if (frameCount % 20 == 1) {
-            bannerText = selector.readRegionText(bmp, NormRect(0.10f, 0.06f, 0.90f, 0.22f), timeoutMs = 550L)
-            if (bannerText.isNotBlank()) {
-                gameOverText = selector.readRegionText(bmp, NormRect(0.10f, 0.14f, 0.90f, 0.42f), timeoutMs = 550L)
-            }
+        // 1. Fast static-frame detector (< 0.5ms): triggers instant OCR (~180ms) whenever
+        //    Level-Up, Treasure Chest, Artifact, Subject, Class, or Map menu pauses the game!
+        val isStatic = vision.isFrameVisuallyStatic(bmp, overlayBounds)
+        if (isStatic) {
+            staticFrameStreak++
+        } else {
+            staticFrameStreak = 0
         }
 
-        val overlayBounds = overlay?.getBoundsNorm(screenW, screenH)
-        val analysis = vision.analyze(bmp, bannerText, gameOverText, overlayBounds)
+        val shouldRunOcr = (staticFrameStreak >= 2 && (nowMs - lastOcrMs) >= 340L) ||
+            (frameCount % 12 == 1 && (nowMs - lastOcrMs) >= 900L)
+
+        val ocrBlocks: List<OcrBlock> = if (shouldRunOcr) {
+            lastOcrMs = nowMs
+            selector.readOcrBlocks(
+                bitmap = bmp,
+                rect = NormRect(0.02f, 0.06f, 0.98f, 0.94f),
+                overlayBounds = overlayBounds,
+                timeoutMs = 700L
+            )
+        } else {
+            emptyList()
+        }
+
+        val analysis = vision.analyze(bmp, ocrBlocks, overlayBounds, isStaticOverride = isStatic)
         if (analysis.detectedMap != null) {
             activeMap = analysis.detectedMap
         }
 
         when (analysis.state) {
             GameState.PLAYING -> {
+                subjectClassScrolls = 0
                 advisor.updateLiveTelemetry(
                     hpRatio = analysis.heroHpRatio,
                     enemyCount = analysis.enemies.size,
@@ -433,56 +455,143 @@ class BotForegroundService : Service() {
                     val hpPct = (advisor.stats.hpRatio * 100f).roundToInt()
                     val title = when {
                         decision.bulletDanger -> "ELAK PELURU!"
+                        decision.huntingChest -> "BURU CHEST!"
                         decision.inDanger -> "HINDAR!"
                         decision.sweepingOrbs -> "AMBIL ORB"
-                        else -> "AKTIF"
+                        else -> "JELAJAH"
                     }
                     val mapBiomeTag = if (activeMap != null) {
                         "${activeMap!!.shortTag}:${analysis.activeBiome.shortTag}"
                     } else {
                         analysis.activeBiome.shortTag
                     }
-                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size} $mapBiomeTag ${acc.gestureStatusTag()}"
+                    val chestPart = if (analysis.chests.isNotEmpty()) " C:${analysis.chests.size}" else ""
+                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size}$chestPart $mapBiomeTag ${acc.gestureStatusTag()}"
                     overlay?.updateStatus(title, sub, true)
                 }
             }
 
             GameState.PAUSE_STATS -> {
-                // Read Hero stats & current stage from Pause / Status screen so advisor adapts!
                 acc.releaseJoystick()
-                val fullStatsText = selector.readRegionText(bmp, NormRect(0.05f, 0.10f, 0.95f, 0.82f), timeoutMs = 950L)
-                advisor.updateFromStatsOcr(fullStatsText)
-                MapProfile.detectMapFromText(fullStatsText)?.let { activeMap = it }
+                val fullText = if (ocrBlocks.isNotEmpty()) {
+                    ocrBlocks.joinToString(" ") { it.text }
+                } else {
+                    selector.readRegionText(bmp, NormRect(0.05f, 0.10f, 0.95f, 0.82f), timeoutMs = 900L)
+                }
+                advisor.updateFromStatsOcr(fullText)
+                MapProfile.detectMapFromText(fullText)?.let { activeMap = it }
                 if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
-                    planner.updateFromScreenText(fullStatsText)
+                    planner.updateFromScreenText(fullText)
                 }
                 val t = advisor.evaluateNeeds(config.upgradeStrategy, config.prioritizeCdrCritDmg, config.adaptiveHeroStats)
                 val mapNote = activeMap?.shortTag?.let { " | $it" } ?: ""
                 overlay?.updateStatus("STATS DIBACA", "Fokus: ${t.reasonTag}$mapNote", false)
-                delay(650L)
+                delay(550L)
+            }
+
+            GameState.SUBJECT_SELECT -> {
+                acc.releaseJoystick()
+                val blocks = if (ocrBlocks.isNotEmpty()) ocrBlocks else selector.readOcrBlocks(bmp, overlayBounds = overlayBounds)
+                val allText = blocks.joinToString(" ") { it.text }
+                if (config.ultimateEnabled && config.autoDetectUltimateFromScreen && allText.isNotBlank()) {
+                    planner.updateFromScreenText(allText)
+                }
+                val wantSubject = config.subject.trim()
+                if (wantSubject.equals("auto", true) || wantSubject.isBlank() || !config.autoSelectSubjectClass) {
+                    // Auto mode: NEVER hijack or spam-tap while user picks their Test Subject!
+                    val detS = planner.activeDetection.subject ?: "Auto"
+                    overlay?.updateStatus("TEST SUBJECT", "Mode Auto ($detS) — silakan pilih di game", true)
+                    delay(500L)
+                } else {
+                    val matchBlock = selector.findNamedItemBlock(blocks, wantSubject)
+                    if (matchBlock != null && (nowMs - lastMenuActionMs) > 950L) {
+                        lastMenuActionMs = nowMs
+                        subjectClassScrolls = 0
+                        overlay?.updateStatus("PILIH SUBJECT", "Ketuk: $wantSubject", true)
+                        acc.tapNorm(matchBlock.centerX, matchBlock.centerY, screenW, screenH)
+                        delay(380L)
+                        val confirmBtn = selector.findButtonBlock(blocks, listOf("SELECT", "EQUIP", "CONFIRM", "NEXT", "START"), minY = 0.72f)
+                        if (confirmBtn != null) {
+                            acc.tapNorm(confirmBtn.centerX, confirmBtn.centerY, screenW, screenH)
+                        }
+                        delay(500L)
+                    } else if ((nowMs - lastMenuActionMs) > 1100L && subjectClassScrolls < 6) {
+                        lastMenuActionMs = nowMs
+                        subjectClassScrolls++
+                        overlay?.updateStatus("CARI SUBJECT", "Mencari $wantSubject ($subjectClassScrolls/6)", true)
+                        acc.swipeNorm(0.50f, 0.72f, 0.50f, 0.34f, screenW, screenH, 260L)
+                        delay(650L)
+                    } else {
+                        overlay?.updateStatus("TEST SUBJECT", "Target: $wantSubject", true)
+                        delay(500L)
+                    }
+                }
+            }
+
+            GameState.CLASS_SELECT -> {
+                acc.releaseJoystick()
+                val blocks = if (ocrBlocks.isNotEmpty()) ocrBlocks else selector.readOcrBlocks(bmp, overlayBounds = overlayBounds)
+                val allText = blocks.joinToString(" ") { it.text }
+                if (config.ultimateEnabled && config.autoDetectUltimateFromScreen && allText.isNotBlank()) {
+                    planner.updateFromScreenText(allText)
+                }
+                val wantClass = config.className.trim()
+                if (wantClass.equals("auto", true) || wantClass.isBlank() || !config.autoSelectSubjectClass) {
+                    // Auto mode: NEVER hijack or spam-tap while user picks their Class!
+                    val detC = planner.activeDetection.className ?: "Auto"
+                    overlay?.updateStatus("PILIH CLASS", "Mode Auto ($detC) — silakan pilih di game", true)
+                    delay(500L)
+                } else {
+                    val matchBlock = selector.findNamedItemBlock(blocks, wantClass)
+                    if (matchBlock != null && (nowMs - lastMenuActionMs) > 950L) {
+                        lastMenuActionMs = nowMs
+                        subjectClassScrolls = 0
+                        overlay?.updateStatus("PILIH CLASS", "Ketuk: $wantClass", true)
+                        acc.tapNorm(matchBlock.centerX, matchBlock.centerY, screenW, screenH)
+                        delay(380L)
+                        val confirmBtn = selector.findButtonBlock(blocks, listOf("SELECT", "EQUIP", "CONFIRM", "NEXT", "START"), minY = 0.72f)
+                        if (confirmBtn != null) {
+                            acc.tapNorm(confirmBtn.centerX, confirmBtn.centerY, screenW, screenH)
+                        }
+                        delay(500L)
+                    } else if ((nowMs - lastMenuActionMs) > 1100L && subjectClassScrolls < 6) {
+                        lastMenuActionMs = nowMs
+                        subjectClassScrolls++
+                        overlay?.updateStatus("CARI CLASS", "Mencari $wantClass ($subjectClassScrolls/6)", true)
+                        acc.swipeNorm(0.50f, 0.72f, 0.50f, 0.34f, screenW, screenH, 260L)
+                        delay(650L)
+                    } else {
+                        overlay?.updateStatus("PILIH CLASS", "Target: $wantClass", true)
+                        delay(500L)
+                    }
+                }
             }
 
             GameState.MAP_SELECT -> {
                 acc.releaseJoystick()
-                val mapScreenText = selector.readRegionText(bmp, NormRect(0.06f, 0.08f, 0.94f, 0.72f), timeoutMs = 850L)
+                val blocks = if (ocrBlocks.isNotEmpty()) ocrBlocks else selector.readOcrBlocks(bmp, overlayBounds = overlayBounds)
+                val mapScreenText = blocks.joinToString(" ") { it.text }
                 val visibleMap = MapProfile.detectMapFromText(mapScreenText) ?: analysis.detectedMap
                 if (visibleMap != null) {
                     activeMap = visibleMap
                 }
 
                 val desiredMap = MapProfile.findByKey(config.targetMap)
-                val now = System.currentTimeMillis()
+                val startBtn = selector.findButtonBlock(blocks, listOf("START", "ENTER", "PLAY"), minY = 0.70f)
+                val startX = startBtn?.centerX ?: config.mainMenuStartButtonX
+                val startY = startBtn?.centerY ?: config.mainMenuStartButtonY
+
                 if (desiredMap != null && config.autoSelectTargetMap) {
                     if (visibleMap?.key == desiredMap.key) {
                         mapSwipeCount = 0
                         overlay?.updateStatus("MAP: ${desiredMap.shortTag}", "Ketuk Start (${desiredMap.displayName})", true)
-                        if (config.autoRestart && now - lastMapActionMs > 1200L) {
-                            lastMapActionMs = now
-                            acc.tapNorm(config.mainMenuStartButtonX, config.mainMenuStartButtonY, screenW, screenH)
+                        if (config.autoRestart && nowMs - lastMapActionMs > 1200L) {
+                            lastMapActionMs = nowMs
+                            acc.tapNorm(startX, startY, screenW, screenH)
                         }
-                        delay(900L)
-                    } else if (now - lastMapActionMs > 1350L && mapSwipeCount < 14) {
-                        lastMapActionMs = now
+                        delay(800L)
+                    } else if (nowMs - lastMapActionMs > 1350L && mapSwipeCount < 14) {
+                        lastMapActionMs = nowMs
                         mapSwipeCount++
                         val swipeRightToLeft = mapSwipeCount <= 7
                         overlay?.updateStatus(
@@ -495,23 +604,23 @@ class BotForegroundService : Service() {
                         } else {
                             acc.swipeNorm(0.22f, 0.45f, 0.78f, 0.45f, screenW, screenH, 260L)
                         }
-                        delay(900L)
+                        delay(850L)
                     } else {
                         overlay?.updateStatus(
                             "PILIH MAP",
                             "Geser ke ${desiredMap.displayName} lalu Mulai",
                             true
                         )
-                        delay(700L)
+                        delay(650L)
                     }
                 } else {
                     val label = visibleMap?.displayName ?: "Pilih Map"
                     overlay?.updateStatus("MAP: ${visibleMap?.shortTag ?: "AUTO"}", "Terdeteksi: $label", true)
-                    if (config.autoRestart && visibleMap != null && now - lastMapActionMs > 1500L) {
-                        lastMapActionMs = now
-                        acc.tapNorm(config.mainMenuStartButtonX, config.mainMenuStartButtonY, screenW, screenH)
+                    if (config.autoRestart && visibleMap != null && nowMs - lastMapActionMs > 1500L) {
+                        lastMapActionMs = nowMs
+                        acc.tapNorm(startX, startY, screenW, screenH)
                     }
-                    delay(850L)
+                    delay(750L)
                 }
             }
 
@@ -520,6 +629,7 @@ class BotForegroundService : Service() {
                 if (config.autoPickUpgrade) {
                     var targetBmp = bmp
                     var extraBmp: Bitmap? = null
+                    var activeBlocks = ocrBlocks
 
                     if (
                         analysis.state == GameState.LEVEL_UP &&
@@ -529,58 +639,99 @@ class BotForegroundService : Service() {
                     ) {
                         overlay?.updateStatus("KOMBO!", "Membuka Magic Combination", true)
                         acc.tapNorm(config.magicCombinationButtonX, config.magicCombinationButtonY, screenW, screenH)
-                        delay(520L)
+                        delay(420L)
                         extraBmp = captureLatestBitmap().first
-                        if (extraBmp != null) targetBmp = extraBmp
+                        if (extraBmp != null) {
+                            targetBmp = extraBmp
+                            activeBlocks = emptyList()
+                        }
                     }
 
                     try {
-                        val choice = selector.chooseUpgrade(targetBmp, analysis.state)
-                        overlay?.updateStatus("PILIH #${choice.cardIndex + 1}", choice.reason, true)
+                        val blocksForPick = if (activeBlocks.isNotEmpty()) {
+                            activeBlocks
+                        } else {
+                            selector.readOcrBlocks(targetBmp, NormRect(0.03f, 0.14f, 0.97f, 0.92f), overlayBounds, 850L)
+                        }
+
+                        // Single-item Chest popup (only an "ACQUIRE" / "OBTAIN" / "CONFIRM" button, no 3 choices)
+                        val acquireBtn = if (analysis.state == GameState.CHEST_OR_ARTIFACT) {
+                            selector.findButtonBlock(blocksForPick, listOf("ACQUIRE", "OBTAIN", "CONFIRM", "OK", "CLOSE"), minY = 0.72f)
+                        } else {
+                            null
+                        }
+
+                        val choice = selector.chooseUpgrade(
+                            bitmap = targetBmp,
+                            state = analysis.state,
+                            preScannedBlocks = blocksForPick,
+                            overlayBounds = overlayBounds
+                        )
+                        val tagPrefix = if (analysis.state == GameState.CHEST_OR_ARTIFACT) "CHEST" else "MAGIC"
+                        overlay?.updateStatus("$tagPrefix #${choice.cardIndex + 1}", choice.reason, true)
                         acc.tapNorm(choice.tapX, choice.tapY, screenW, screenH)
                         upgradesPicked++
 
                         if (analysis.state == GameState.CHEST_OR_ARTIFACT) {
-                            delay(380L)
-                            acc.tapNorm(config.chestConfirmButtonX, config.chestConfirmButtonY, screenW, screenH)
+                            delay(280L)
+                            val cx = acquireBtn?.centerX ?: config.chestConfirmButtonX
+                            val cy = acquireBtn?.centerY ?: config.chestConfirmButtonY
+                            acc.tapNorm(cx, cy, screenW, screenH)
                         }
-                        delay(580L)
+                        // Reset static detector & resume steering quickly with minimal delay!
+                        staticFrameStreak = 0
+                        vision.resetStaticDetector()
+                        delay(260L)
                     } finally {
                         extraBmp?.recycle()
                     }
+                } else {
+                    overlay?.updateStatus("NAIK LEVEL", "Auto-Pick nonaktif — pilih manual", false)
+                    delay(400L)
                 }
             }
 
             GameState.ULTIMATE_UNLOCK -> {
                 acc.releaseJoystick()
                 val name = planner.activeDetection.targetUltimate?.name ?: "Ultimate"
+                val btn = selector.findButtonBlock(ocrBlocks, listOf("CONFIRM", "ACQUIRE", "ACTIVATE", "OK"), minY = 0.68f)
                 overlay?.updateStatus("ULTIMATE!", "Aktivasi $name", true)
-                acc.tapNorm(config.ultimateConfirmButtonX, config.ultimateConfirmButtonY, screenW, screenH)
-                delay(750L)
+                acc.tapNorm(btn?.centerX ?: config.ultimateConfirmButtonX, btn?.centerY ?: config.ultimateConfirmButtonY, screenW, screenH)
+                staticFrameStreak = 0
+                vision.resetStaticDetector()
+                delay(450L)
             }
 
             GameState.GAME_OVER -> {
                 acc.releaseJoystick()
                 if (config.autoRestart) {
+                    val btn = selector.findButtonBlock(ocrBlocks, listOf("RETRY", "TRY AGAIN", "CONFIRM", "OK"), minY = 0.68f)
                     overlay?.updateStatus("RESTART", "Game Over -> Mulai ulang", true)
-                    acc.tapNorm(config.gameOverConfirmButtonX, config.gameOverConfirmButtonY, screenW, screenH)
-                    delay(850L)
+                    acc.tapNorm(btn?.centerX ?: config.gameOverConfirmButtonX, btn?.centerY ?: config.gameOverConfirmButtonY, screenW, screenH)
+                    staticFrameStreak = 0
+                    vision.resetStaticDetector()
+                    delay(750L)
                 }
             }
 
             GameState.MAIN_MENU -> {
                 acc.releaseJoystick()
-                val menuText = selector.readRegionText(bmp, NormRect(0.06f, 0.10f, 0.94f, 0.78f), timeoutMs = 800L)
+                val blocks = if (ocrBlocks.isNotEmpty()) ocrBlocks else selector.readOcrBlocks(bmp, overlayBounds = overlayBounds)
+                val menuText = blocks.joinToString(" ") { it.text }
                 if (menuText.isNotBlank()) {
                     MapProfile.detectMapFromText(menuText)?.let { activeMap = it }
                     if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
                         planner.updateFromScreenText(menuText)
                     }
                 }
-                if (config.autoRestart) {
-                    overlay?.updateStatus("MENU", ultimateTag(), true)
-                    acc.tapNorm(config.mainMenuStartButtonX, config.mainMenuStartButtonY, screenW, screenH)
-                    delay(850L)
+                if (config.autoRestart && (nowMs - lastMenuActionMs) > 1200L) {
+                    val startBtn = selector.findButtonBlock(blocks, listOf("START", "PLAY"), minY = 0.65f)
+                    if (startBtn != null) {
+                        lastMenuActionMs = nowMs
+                        overlay?.updateStatus("MENU", ultimateTag(), true)
+                        acc.tapNorm(startBtn.centerX, startBtn.centerY, screenW, screenH)
+                    }
+                    delay(750L)
                 }
             }
         }

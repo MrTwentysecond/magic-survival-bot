@@ -224,4 +224,82 @@ class BotCoreTest {
         assertEquals(0.74f, keptY, 0.001f)
         assertEquals(0.16f, keptR, 0.001f)
     }
+
+    @Test
+    fun ocrBlockClassifierDetectsLevelUpWithoutBannerAndSeparatesSubjectClass() {
+        // Level-Up screen EVEN WHEN top "LEVEL UP" banner is hidden behind floating pill!
+        val levelUpBlocks = listOf(
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Explorer Lv.2", 0.22f, 0.25f, 0.80f, 0.30f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Pickup Range +25%", 0.22f, 0.31f, 0.80f, 0.36f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Fast Casting Lv.3", 0.22f, 0.44f, 0.80f, 0.49f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Magic Cooldown -5%", 0.22f, 0.50f, 0.80f, 0.55f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Vitality NEW", 0.22f, 0.63f, 0.80f, 0.68f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Retrieve Mana", 0.32f, 0.85f, 0.68f, 0.89f)
+        )
+        val (lvlState, _) = com.mrtwentysecond.magicsurvivalbot.core.VisionEngine.classifyFromOcrBlocks(levelUpBlocks)
+        assertEquals(GameState.LEVEL_UP, lvlState)
+
+        // Dynamic bounding-box selector must cluster into 3 cards and pick Fast Casting (#2) at y ~= 0.495!
+        val selector = UpgradeSelector(BotConfig(), UltimatePlanner(enabled = false), HeroStatAdvisor())
+        val choice = selector.chooseFromOcrBlocks(levelUpBlocks, GameState.LEVEL_UP)
+        assertNotNull(choice)
+        assertEquals(1, choice!!.cardIndex)
+        assertTrue(choice.tapY in 0.45f..0.55f)
+        assertTrue(choice.reason.contains("CDR"))
+
+        // Subject & Class screens must NOT be misclassified as MAIN_MENU!
+        val subjBlocks = listOf(
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("TEST SUBJECT", 0.25f, 0.10f, 0.75f, 0.15f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Summoner", 0.30f, 0.42f, 0.70f, 0.47f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("SELECT", 0.35f, 0.82f, 0.65f, 0.88f)
+        )
+        assertEquals(GameState.SUBJECT_SELECT, com.mrtwentysecond.magicsurvivalbot.core.VisionEngine.classifyFromOcrBlocks(subjBlocks).first)
+
+        val classBlocks = listOf(
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("CLASS", 0.35f, 0.10f, 0.65f, 0.15f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("Archmage", 0.30f, 0.45f, 0.70f, 0.50f),
+            com.mrtwentysecond.magicsurvivalbot.core.OcrBlock("START", 0.35f, 0.82f, 0.65f, 0.88f)
+        )
+        assertEquals(GameState.CLASS_SELECT, com.mrtwentysecond.magicsurvivalbot.core.VisionEngine.classifyFromOcrBlocks(classBlocks).first)
+    }
+
+    @Test
+    fun navigatorPrioritizesChestsAndCommitsToOrbClusterWithoutSpinning() {
+        val nav = Navigator(BotConfig(movementMode = "hybrid"))
+
+        // Chest on the right MUST beat orbs on the left!
+        val chestFrame = FrameAnalysis(
+            state = GameState.PLAYING,
+            width = 360,
+            height = 800,
+            playerX = 180f,
+            playerY = 400f,
+            chests = listOf(DetectedCluster(310f, 400f, 130f, 4.2f, 18, isChest = true)),
+            orbs = listOf(
+                DetectedCluster(80f, 400f, 100f, 1.3f, 5),
+                DetectedCluster(90f, 380f, 92f, 1.3f, 5)
+            )
+        )
+        val chestDecision = nav.computeSteering(chestFrame, elapsedSecOverride = 0f)
+        assertTrue(chestDecision.huntingChest)
+        assertTrue(cos(chestDecision.angleRad) > 0.8f)
+
+        // Symmetric orbs on left AND right: old sum cancelled to 0; new sector locking MUST commit!
+        nav.reset()
+        val symmetricOrbs = FrameAnalysis(
+            state = GameState.PLAYING,
+            width = 360,
+            height = 800,
+            playerX = 180f,
+            playerY = 400f,
+            orbs = listOf(
+                DetectedCluster(70f, 400f, 110f, 1.3f, 5),
+                DetectedCluster(290f, 400f, 110f, 1.3f, 5),
+                DetectedCluster(295f, 410f, 115f, 1.3f, 5)
+            )
+        )
+        val orbDecision = nav.computeSteering(symmetricOrbs, elapsedSecOverride = 0f)
+        assertTrue(orbDecision.sweepingOrbs)
+        assertTrue(cos(orbDecision.angleRad) > 0.7f)
+    }
 }

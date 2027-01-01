@@ -221,12 +221,19 @@ class UltimatePlanner(
             "Overmind", "Deus Ex Machina", "Magic Circle", "Great Magic Circle", "Intelligence"
         )
 
+        val EXTRA_SUBJECT_NAMES = listOf(
+            "Human", "Elf", "Spirit", "Demon",
+            "Archmage", "Archaeologist", "Scholar", "Bishop", "Magician",
+            "Black Mage", "Dark Mage", "Arcanist", "Enchanter", "Elementalist", "Lich"
+        )
+
         val EXTRA_KNOWN_NAMES = listOf(
-            "Archmage", "Archaeologist", "Scholar", "Bishop", "Magician", "Black Mage", "Arcanist"
+            "Archmage", "Archaeologist", "Scholar", "Bishop", "Magician",
+            "Black Mage", "Dark Mage", "Arcanist", "Enchanter", "Elementalist", "Lich"
         )
 
         val ALL_SUBJECTS: List<String> by lazy {
-            (listOf("auto") + BUILTIN_RECIPES.map { it.subject }.distinct() + EXTRA_KNOWN_NAMES).distinct()
+            (listOf("auto") + BUILTIN_RECIPES.map { it.subject }.distinct() + EXTRA_SUBJECT_NAMES).distinct()
         }
 
         val ALL_CLASSES: List<String> by lazy {

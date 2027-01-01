@@ -49,24 +49,24 @@ class MainActivity : AppCompatActivity() {
 
     private val moveModeKeys = listOf("hybrid", "cv_only", "kiting_only")
     private val moveModeLabels = listOf(
-        "Otomatis Cerdas (Hindar + Ambil Orb + Muter) ★",
-        "Fokus Hindar & Ambil Orb Saja",
+        "Prioritas Buru Chest & Orb + Hindar Musuh ★",
+        "Murni Buru Chest/Orb & Hindar (Tanpa Jelajah)",
         "Pola Muter Saja (Ringan)"
     )
     private val moveModeDescs = listOf(
-        "Rekomendasi: menghindari musuh/peluru, menyapu mana orb, sekaligus memutar agar tidak diam.",
-        "Murni bereaksi ke posisi musuh, peluru merah, dan mana orb tanpa pola memutar tambahan.",
-        "Hanya menggerakkan Hero memutar sesuai pola tanpa analisis musuh/orb (paling hemat baterai)."
+        "Rekomendasi: langsung memburu Chest (peti emas/panah) & kumpulan Orb terbesar sambil menghindar peluru/musuh.",
+        "Hanya bergerak ke arah Chest, Orb, dan menghindari peluru/musuh tanpa sapuan jelajah tambahan.",
+        "Hanya menggerakkan Hero memutar sesuai pola tanpa analisis musuh/chest/orb (paling hemat baterai)."
     )
 
     private val kitingKeys = listOf("circle", "figure8")
     private val kitingLabels = listOf(
-        "Melingkar (Bulat Stabil)",
+        "Melingkar Lebar (Jelajah Cari Chest)",
         "Angka 8 (Zig-Zag Memecah Musuh)"
     )
     private val kitingDescs = listOf(
-        "Hero berputar melingkar stabil untuk mengumpulkan musuh di belakang dan mengambil orb.",
-        "Hero bergerak membentuk angka 8 agar kepungan musuh dan tembakan laser lebih mudah dipecah."
+        "Dipakai hanya saat layar kosong dari Chest/Orb agar Hero menjelajah mencari peti & orb baru.",
+        "Hero bergerak membentuk angka 8 saat menjelajah agar kepungan musuh dan tembakan laser mudah dipecah."
     )
 
     private val strategyKeys = listOf("adaptive", "offense_cdr_crit_dmg", "survival_first")
@@ -99,7 +99,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(BotForegroundService.EXTRA_RESULT_DATA, result.data)
             }
             ContextCompat.startForegroundService(this, intent)
-            Toast.makeText(this, "Floating Bot v1.3 aktif!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Floating Bot v1.4 aktif!", Toast.LENGTH_SHORT).show()
             updateStatusUI()
         } else {
             Toast.makeText(this, "Izin rekam layar dibatalkan.", Toast.LENGTH_SHORT).show()
@@ -162,6 +162,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.switchOvermindDem.isChecked = config.autoPrioritizeOvermindDem
         binding.switchAutoComboBtn.isChecked = config.autoTriggerCombinationButton
+        binding.switchAutoSelectSubjectClass.isChecked = config.autoSelectSubjectClass
 
         val mapIdx = targetMapKeys.indexOf(config.targetMap).coerceAtLeast(0)
         val stratIdx = strategyKeys.indexOf(config.upgradeStrategy).coerceAtLeast(0)
@@ -209,7 +210,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.tvUltimateSummary.text = when {
             subject.equals("auto", true) || className.equals("auto", true) ->
-                "Mode Auto: bot akan mendeteksi Character & Class langsung dari layar menu game."
+                "Mode Auto: bot akan mendeteksi Character & Class yang Anda pilih di layar game tanpa mengganggu pilihan Anda."
             det.targetUltimate != null -> {
                 val u = det.targetUltimate
                 "Target Ultimate: ${u.name}\nKombinasi: ${u.combination}\nBahan: ${u.primaryMagic} (${u.primaryAttribute}) + ${u.secondaryMagic} (${u.secondaryAttribute})"
@@ -322,6 +323,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.switchOvermindDem.setOnCheckedChangeListener(switchListener)
         binding.switchAutoComboBtn.setOnCheckedChangeListener(switchListener)
+        binding.switchAutoSelectSubjectClass.setOnCheckedChangeListener(switchListener)
         binding.switchAutoSelectMap.setOnCheckedChangeListener(switchListener)
         binding.switchCdrCritDmg.setOnCheckedChangeListener(switchListener)
         binding.switchAdaptiveStats.setOnCheckedChangeListener(switchListener)
@@ -364,6 +366,7 @@ class MainActivity : AppCompatActivity() {
             preferredUltimate = prefUlt,
             autoPrioritizeOvermindDem = binding.switchOvermindDem.isChecked,
             autoTriggerCombinationButton = binding.switchAutoComboBtn.isChecked,
+            autoSelectSubjectClass = binding.switchAutoSelectSubjectClass.isChecked,
             targetMap = targetMapKeys[binding.spinnerTargetMap.selectedItemPosition],
             autoSelectTargetMap = binding.switchAutoSelectMap.isChecked,
             upgradeStrategy = strategyKeys[binding.spinnerUpgradeStrategy.selectedItemPosition],

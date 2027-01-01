@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import com.mrtwentysecond.magicsurvivalbot.config.BotConfig
 import com.mrtwentysecond.magicsurvivalbot.config.NormRect
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -16,6 +18,8 @@ enum class GameState {
     ULTIMATE_UNLOCK,
     GAME_OVER,
     MAIN_MENU,
+    SUBJECT_SELECT,
+    CLASS_SELECT,
     MAP_SELECT,
     PAUSE_STATS
 }
@@ -26,7 +30,8 @@ data class DetectedCluster(
     val distance: Float,
     val weight: Float,
     val count: Int,
-    val isHealing: Boolean = false
+    val isHealing: Boolean = false,
+    val isChest: Boolean = false
 )
 
 data class FrameAnalysis(
@@ -38,33 +43,92 @@ data class FrameAnalysis(
     val enemies: List<DetectedCluster> = emptyList(),
     val bullets: List<DetectedCluster> = emptyList(),
     val orbs: List<DetectedCluster> = emptyList(),
+    val chests: List<DetectedCluster> = emptyList(),
     val heroHpRatio: Float? = null,
     val combinationReady: Boolean = false,
     val activeBiome: BiomeType = BiomeType.ASH_GREY,
-    val detectedMap: MapInfo? = null
+    val detectedMap: MapInfo? = null,
+    val isStaticFrame: Boolean = false
 )
 
 /**
  * High-speed pure-Kotlin computer vision engine tuned directly against real
  * Magic Survival POCO F6 gameplay recordings (including dynamic-biome Depths & Terra maps):
  * - Masks out our own Floating Pill overlay so its dark box & red Stop button never cause false alerts
+ * - Detects static/paused frames (~180ms) to trigger instant OCR on Level-Up / Chest / Menu screens
  * - Estimates live median floor RGB & luminance every frame to stay accurate as Depths/Terra change biomes
- * - Detects red-cored enemies, pure-black early enemies, crimson lasers/AoE rings, and mana/healing orbs
+ * - Detects ground Treasure Chests & off-screen Chest Arrows, Mana/Healing Orbs, enemies, and crimson lasers
  * - Reads live Hero HP bar percentage right below the player sprite
  */
 class VisionEngine(private var config: BotConfig) {
 
     private var pixelBuffer = IntArray(0)
+    private var prevThumb = IntArray(THUMB_SIZE)
+    private var hasPrevThumb = false
 
     fun updateConfig(newConfig: BotConfig) {
         config = newConfig
     }
 
+    fun resetStaticDetector() {
+        hasPrevThumb = false
+    }
+
+    /**
+     * Measure inter-frame luminance change on the playfield (ignoring overlay pill) to detect
+     * when Magic Survival pauses the world for a Level-Up, Chest, Artifact, or Menu screen.
+     */
+    fun isFrameVisuallyStatic(bitmap: Bitmap, overlayBounds: NormRect? = null): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        val total = w * h
+        if (pixelBuffer.size < total) {
+            pixelBuffer = IntArray(total)
+        }
+        bitmap.getPixels(pixelBuffer, 0, w, 0, 0, w, h)
+        return computeIsStatic(pixelBuffer, w, h, overlayBounds)
+    }
+
+    private fun computeIsStatic(pixels: IntArray, w: Int, h: Int, overlayBounds: NormRect?): Boolean {
+        val ovX1 = if (overlayBounds != null) (overlayBounds.x1 * w).toInt() else -1
+        val ovY1 = if (overlayBounds != null) (overlayBounds.y1 * h).toInt() else -1
+        val ovX2 = if (overlayBounds != null) (overlayBounds.x2 * w).toInt() else -1
+        val ovY2 = if (overlayBounds != null) (overlayBounds.y2 * h).toInt() else -1
+
+        var diffSum = 0L
+        var compared = 0
+        var idx = 0
+        for (gy in 0 until THUMB_ROWS) {
+            val y = ((0.18f + 0.68f * gy / (THUMB_ROWS - 1)) * h).toInt().coerceIn(0, h - 1)
+            val rowOff = y * w
+            for (gx in 0 until THUMB_COLS) {
+                val x = ((0.08f + 0.84f * gx / (THUMB_COLS - 1)) * w).toInt().coerceIn(0, w - 1)
+                val c = pixels[rowOff + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val lum = (77 * r + 150 * g + 29 * b) shr 8
+                val inOv = x in ovX1..ovX2 && y in ovY1..ovY2
+                if (hasPrevThumb && !inOv) {
+                    diffSum += abs(lum - prevThumb[idx])
+                    compared++
+                }
+                prevThumb[idx] = lum
+                idx++
+            }
+        }
+        val wasInit = hasPrevThumb
+        hasPrevThumb = true
+        if (!wasInit || compared < 16) return false
+        val meanDiff = diffSum.toFloat() / compared.toFloat()
+        return meanDiff < 3.8f
+    }
+
     fun analyze(
         bitmap: Bitmap,
-        bannerText: String = "",
-        gameOverText: String = "",
-        overlayBounds: NormRect? = null
+        ocrBlocks: List<OcrBlock> = emptyList(),
+        overlayBounds: NormRect? = null,
+        isStaticOverride: Boolean? = null
     ): FrameAnalysis {
         val w = bitmap.width
         val h = bitmap.height
@@ -76,10 +140,10 @@ class VisionEngine(private var config: BotConfig) {
 
         val px = config.playerCenterX * w
         val py = config.playerCenterY * h
+        val isStatic = isStaticOverride ?: computeIsStatic(pixelBuffer, w, h, overlayBounds)
 
-        val combinedText = "$bannerText $gameOverText"
-        val detectedMap = MapProfile.detectMapFromText(combinedText)
-        val state = detectState(pixelBuffer, w, h, bannerText, gameOverText, detectedMap)
+        val (ocrState, detectedMap) = classifyFromOcrBlocks(ocrBlocks)
+        val state = ocrState ?: detectVisualPopupState(pixelBuffer, w, h, isStatic)
         if (state != GameState.PLAYING) {
             val comboReady = if (state == GameState.LEVEL_UP) {
                 isMagicCombinationReady(pixelBuffer, w, h)
@@ -93,7 +157,8 @@ class VisionEngine(private var config: BotConfig) {
                 playerX = px,
                 playerY = py,
                 combinationReady = comboReady,
-                detectedMap = detectedMap
+                detectedMap = detectedMap,
+                isStaticFrame = isStatic
             )
         }
 
@@ -108,9 +173,11 @@ class VisionEngine(private var config: BotConfig) {
             enemies = scan.enemies,
             bullets = scan.bullets,
             orbs = scan.orbs,
+            chests = scan.chests,
             heroHpRatio = hpRatio,
             activeBiome = scan.biome,
-            detectedMap = detectedMap
+            detectedMap = detectedMap,
+            isStaticFrame = isStatic
         )
     }
 
@@ -169,48 +236,19 @@ class VisionEngine(private var config: BotConfig) {
         return totalCount > 0 && (glowCount.toFloat() / totalCount.toFloat()) >= 0.08f
     }
 
-    private fun detectState(
+    private fun detectVisualPopupState(
         pixels: IntArray,
         w: Int,
         h: Int,
-        bannerText: String,
-        gameOverText: String,
-        detectedMap: MapInfo?
+        isStatic: Boolean
     ): GameState {
-        val bannerUp = bannerText.uppercase()
-        val goUp = gameOverText.uppercase()
-
-        if ("ULTIMATE" in bannerUp || "ULTIMATE" in goUp) {
-            return GameState.ULTIMATE_UNLOCK
-        }
-        if ("GAME OVER" in goUp || "GAME OVER" in bannerUp || "RESULT" in goUp || "RETRY" in goUp) {
-            return GameState.GAME_OVER
-        }
-        if ("PAUSED" in bannerUp || "STATUS" in bannerUp || "COOLDOWN" in goUp) {
-            return GameState.PAUSE_STATS
-        }
-        if (listOf("ARTIFACT", "TREASURE", "CHEST", "RELIC", "MERCHANT").any { it in bannerUp }) {
-            return GameState.CHEST_OR_ARTIFACT
-        }
-        if (listOf("LEVEL UP", "MAGIC COMBINATION", "COMBINATION", "CHOOSE", "SPECIAL").any { it in bannerUp }) {
-            return GameState.LEVEL_UP
-        }
-        if (
-            detectedMap != null ||
-            listOf("SELECT AREA", "MAP", "STAGE", "CLEAR TIME", "BEST TIME", "HARD MODE").any { it in bannerUp || it in goUp }
-        ) {
-            return GameState.MAP_SELECT
-        }
-        if (listOf("START", "MAGIC SURVIVAL", "TEST SUBJECT", "CLASS").any { it in bannerUp || it in goUp }) {
-            return GameState.MAIN_MENU
-        }
-
-        // Strict visual card-border check (prevents false LEVEL_UP triggers during bright combat!)
+        // Fallback visual card-border check ONLY when screen is dark-dimmed AND static (prevents combat false triggers!)
+        if (!isStatic) return GameState.PLAYING
         val marginMean = regionMeanLuma(pixels, w, h, 0.01f, 0.24f, 0.08f, 0.78f)
-        if (marginMean < 72f) {
+        if (marginMean < 78f) {
             var strongCards = 0
             for (card in config.upgradeCards) {
-                if (cardBorderStrength(pixels, w, h, card) >= 92f) {
+                if (cardBorderStrength(pixels, w, h, card) >= 72f) {
                     strongCards++
                 }
             }
@@ -222,7 +260,6 @@ class VisionEngine(private var config: BotConfig) {
                 }
             }
         }
-
         return GameState.PLAYING
     }
 
@@ -332,6 +369,7 @@ class VisionEngine(private var config: BotConfig) {
         val enemies: List<DetectedCluster>,
         val bullets: List<DetectedCluster>,
         val orbs: List<DetectedCluster>,
+        val chests: List<DetectedCluster>,
         val biome: BiomeType
     )
 
@@ -446,9 +484,18 @@ class VisionEngine(private var config: BotConfig) {
         val orbSumX = FloatArray(cellCount)
         val orbSumY = FloatArray(cellCount)
 
+        val chestHits = IntArray(cellCount)
+        val chestBorderHits = IntArray(cellCount)
+        val chestSumX = FloatArray(cellCount)
+        val chestSumY = FloatArray(cellCount)
+
         val step = 2
         val invW = gridCols.toFloat() / w.toFloat()
         val invH = gridRows.toFloat() / h.toFloat()
+        val borderLeft = (w * 0.14f).toInt()
+        val borderRight = (w * 0.86f).toInt()
+        val borderTop = (h * 0.21f).toInt()
+        val borderBottom = (h * 0.82f).toInt()
 
         var totalSampled = 0
         var totalVeryDark = 0
@@ -461,6 +508,7 @@ class VisionEngine(private var config: BotConfig) {
             val gy = min(gridRows - 1, (y * invH).toInt())
             val gridRowOffset = gy * gridCols
             val inOverlayY = y in ovY1..ovY2
+            val isBorderY = y <= borderTop || y >= borderBottom
 
             for (x in 0 until w step step) {
                 if (inOverlayY && x in ovX1..ovX2) continue
@@ -492,25 +540,34 @@ class VisionEngine(private var config: BotConfig) {
                     }
                 }
 
-                // 2. Mana Orbs & Runes (biome-adaptive luminance & channel excess above shifting floor!)
+                // 2. Treasure Chests, Gold Relic Boxes & Off-Screen Chest Directional Arrows!
+                //    Warm bright gold/yellow-amber glow standing out sharply above current floor
+                if (r >= 200 && g >= 140 && b <= 98 && (r - b) >= 105 && (r - bgR) >= 42f && pixelLuma >= bgLuma + 16f) {
+                    val isNearEdge = isBorderY || x <= borderLeft || x >= borderRight
+                    chestHits[idx]++
+                    if (isNearEdge) chestBorderHits[idx]++
+                    chestSumX[idx] += x.toFloat()
+                    chestSumY[idx] += y.toFloat()
+                    // Also count smaller gold clusters as high-value gold mana orbs
+                    orbHits[idx]++
+                    orbWeightSum[idx] += 2.6f
+                    orbSumX[idx] += x.toFloat()
+                    orbSumY[idx] += y.toFloat()
+                    continue
+                }
+
+                // 3. Mana Orbs & Runes (Blue, Pink/Magenta, Green Healing / Magnet Rune)
                 if (maxC >= 150 && delta >= 65 && pixelLuma >= bgLuma + 18f) {
                     if (b >= 180 && b - r >= 65 && g >= 115 && (b - bgB) >= 40f) {
                         orbHits[idx]++
-                        orbWeightSum[idx] += 1.2f
-                        orbSumX[idx] += x.toFloat()
-                        orbSumY[idx] += y.toFloat()
-                        continue
-                    }
-                    if (r >= 195 && g >= 135 && b <= 95 && r - b >= 110 && (r - bgR) >= 40f) {
-                        orbHits[idx]++
-                        orbWeightSum[idx] += 2.2f
+                        orbWeightSum[idx] += 1.3f
                         orbSumX[idx] += x.toFloat()
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
                     if (r >= 195 && b >= 190 && g <= 145 && min(r, b) - g >= 58) {
                         orbHits[idx]++
-                        orbWeightSum[idx] += 1.7f
+                        orbWeightSum[idx] += 1.9f
                         orbSumX[idx] += x.toFloat()
                         orbSumY[idx] += y.toFloat()
                         continue
@@ -518,14 +575,14 @@ class VisionEngine(private var config: BotConfig) {
                     if (g >= 175 && g - r >= 55 && g - b >= 55 && (g - bgG) >= 40f) {
                         orbHits[idx]++
                         orbHealHits[idx]++
-                        orbWeightSum[idx] += 1.8f
+                        orbWeightSum[idx] += 2.1f
                         orbSumX[idx] += x.toFloat()
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
                 }
 
-                // 3. Vivid Red / Crimson enemy core or expanding red warning ring (adaptive vs red floor!)
+                // 4. Vivid Red / Crimson enemy core or expanding red warning ring (adaptive vs red floor!)
                 if (r >= 150 && r - g >= 75 && r - b >= 75 && g <= 95 && b <= 105 && ((r - g) - bgRedBias) >= 45f) {
                     redHits[idx]++
                     enemySumX[idx] += x.toFloat()
@@ -533,7 +590,7 @@ class VisionEngine(private var config: BotConfig) {
                     continue
                 }
 
-                // 4. Jet-black enemy body silhouette (contrast-checked against current biome floor!)
+                // 5. Jet-black enemy body silhouette (contrast-checked against current biome floor!)
                 if (maxC <= 26 && delta <= 18) {
                     totalVeryDark++
                     if (bgLuma - pixelLuma >= 28f || bgLuma < 44f) {
@@ -549,13 +606,14 @@ class VisionEngine(private var config: BotConfig) {
         val darkFrac = if (totalSampled > 0) totalVeryDark.toFloat() / totalSampled.toFloat() else 1f
         // Guard against full-black transition/loading screens (prevents E:716!)
         if (darkFrac > 0.45f || meanLuma < 24f) {
-            return ScanResult(emptyList(), emptyList(), emptyList(), floor.biome)
+            return ScanResult(emptyList(), emptyList(), emptyList(), emptyList(), floor.biome)
         }
 
         val allowPureBlackEnemies = bgLuma >= 42f
         val enemies = ArrayList<DetectedCluster>(32)
         val bullets = ArrayList<DetectedCluster>(24)
         val orbs = ArrayList<DetectedCluster>(32)
+        val chests = ArrayList<DetectedCluster>(8)
 
         for (gy in 0 until gridRows) {
             val rowOff = gy * gridCols
@@ -569,6 +627,20 @@ class VisionEngine(private var config: BotConfig) {
                     val dist = hypot(cx - px, cy - py)
                     val wgt = max(2.2f, sqrt(bCnt.toFloat()) * 1.4f)
                     bullets.add(DetectedCluster(cx, cy, dist, wgt, bCnt))
+                }
+
+                val cCnt = chestHits[i]
+                // Ground Treasure Chests / Relic Boxes (>= 6 gold pixels) or Off-Screen Border Arrows (>= 4 gold pixels at edge)
+                if (cCnt in 6..180 || (chestBorderHits[i] >= 4 && cCnt <= 180)) {
+                    val cx = chestSumX[i] / cCnt
+                    val cy = chestSumY[i] / cCnt
+                    // Ignore top-right HUD info/gem icon area (x > 0.84, y < 0.19)
+                    val isHudBadge = cx > w * 0.84f && cy < h * 0.19f
+                    if (!isHudBadge) {
+                        val dist = hypot(cx - px, cy - py)
+                        val wgt = if (chestBorderHits[i] >= 4) 4.2f else max(3.5f, sqrt(cCnt.toFloat()) * 1.25f)
+                        chests.add(DetectedCluster(cx, cy, dist, wgt, cCnt, isChest = true))
+                    }
                 }
 
                 val rCnt = redHits[i]
@@ -593,7 +665,7 @@ class VisionEngine(private var config: BotConfig) {
                 }
 
                 val oCnt = orbHits[i]
-                if (oCnt in 2..38) {
+                if (oCnt in 2..42) {
                     val cx = orbSumX[i] / oCnt
                     val cy = orbSumY[i] / oCnt
                     val dist = hypot(cx - px, cy - py)
@@ -603,7 +675,7 @@ class VisionEngine(private var config: BotConfig) {
             }
         }
 
-        return ScanResult(enemies, bullets, orbs, floor.biome)
+        return ScanResult(enemies, bullets, orbs, chests, floor.biome)
     }
 
     private fun hasCrimsonNeighbor(pixels: IntArray, w: Int, h: Int, x: Int, y: Int): Boolean {
@@ -647,5 +719,92 @@ class VisionEngine(private var config: BotConfig) {
         val g = (color shr 8) and 0xFF
         val b = color and 0xFF
         return 0.299f * r + 0.587f * g + 0.114f * b
+    }
+
+    companion object {
+        private const val THUMB_COLS = 10
+        private const val THUMB_ROWS = 14
+        private const val THUMB_SIZE = THUMB_COLS * THUMB_ROWS
+
+        private val LEVEL_UP_KEYWORDS = listOf(
+            "LEVEL UP", "MAGIC COMBINATION", "COMBINATION", "RETRIEVE MANA",
+            "MANA RETRIEVAL", "SELECT MAGIC", "SPECIAL MAGIC", "ATTRIBUTE", "CHOOSE"
+        )
+        private val CHEST_KEYWORDS = listOf(
+            "ARTIFACT", "TREASURE", "CHEST", "RELIC", "MERCHANT", "ACQUIRE", "OBTAIN"
+        )
+        private val CARD_INDICATOR_REGEX = Regex(
+            "(?:\\bLV\\.?\\s*\\d|\\bNEW\\b|\\bMAX\\b|\\bACTIVE\\b|\\bPASSIVE\\b|\\bSPECIAL\\b|COOLDOWN|CRITICAL|DAMAGE|DURATION|PICKUP|MOVEMENT)",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Classify Magic Survival's current UI screen from full-screen ML Kit OCR blocks
+         * (with our own Floating Pill already stripped out!).
+         */
+        fun classifyFromOcrBlocks(blocks: List<OcrBlock>): Pair<GameState?, MapInfo?> {
+            if (blocks.isEmpty()) return null to null
+            val fullUp = blocks.joinToString(" ") { it.text }.uppercase(Locale.ROOT)
+            val detectedMap = MapProfile.detectMapFromText(fullUp)
+
+            if ("ULTIMATE" in fullUp && listOf("UNLOCK", "ACQUIRE", "ACTIVATE", "CONFIRM", "AWAKEN").any { it in fullUp }) {
+                return GameState.ULTIMATE_UNLOCK to detectedMap
+            }
+            if (listOf("GAME OVER", "SURVIVAL TIME", "RETRY", "TRY AGAIN").any { it in fullUp } ||
+                ("RESULT" in fullUp && listOf("GOLD", "GEM", "KILL", "TIME").any { it in fullUp })
+            ) {
+                return GameState.GAME_OVER to detectedMap
+            }
+            if (listOf("PAUSED", "RESUME", "GIVE UP").any { it in fullUp } ||
+                ("COOLDOWN" in fullUp && "CRITICAL" in fullUp && "MOVEMENT" in fullUp && "RETRIEVE MANA" !in fullUp)
+            ) {
+                return GameState.PAUSE_STATS to detectedMap
+            }
+
+            // Distinguish Test Subject & Class screens cleanly from Main Menu & Level-Up!
+            val topUp = blocks.filter { it.centerY < 0.28f }.joinToString(" ") { it.text }.uppercase(Locale.ROOT)
+            if ("TEST SUBJECT" in fullUp || ("SUBJECT" in topUp && "MAGIC SURVIVAL" !in fullUp)) {
+                return GameState.SUBJECT_SELECT to detectedMap
+            }
+            if ("CLASS" in topUp && "LEVEL UP" !in fullUp && "RETRIEVE MANA" !in fullUp && "ARTIFACT" !in fullUp) {
+                return GameState.CLASS_SELECT to detectedMap
+            }
+
+            // Chest / Relic / Artifact / Merchant popup
+            if (CHEST_KEYWORDS.any { it in fullUp } && "TEST SUBJECT" !in fullUp) {
+                return GameState.CHEST_OR_ARTIFACT to detectedMap
+            }
+
+            // Level Up / Magic Selection (works even if top "LEVEL UP" banner is covered!)
+            if (LEVEL_UP_KEYWORDS.any { it in fullUp }) {
+                return GameState.LEVEL_UP to detectedMap
+            }
+            val midCardBlocks = blocks.filter { it.centerY in 0.20f..0.82f }
+            val cardHitBands = midCardBlocks
+                .filter { CARD_INDICATOR_REGEX.containsMatchIn(it.text) }
+                .map { (it.centerY * 6f).toInt() }
+                .distinct()
+            if (cardHitBands.size >= 2) {
+                val isArtifactRarity = listOf("NORMAL", "RARE", "EPIC", "LEGENDARY").count { it in fullUp } >= 2
+                return (if (isArtifactRarity) GameState.CHEST_OR_ARTIFACT else GameState.LEVEL_UP) to detectedMap
+            }
+
+            // Map / Stage Selection (Depths / Terra / Artificial Ecosystem)
+            if (
+                detectedMap != null ||
+                listOf("SELECT AREA", "CLEAR TIME", "BEST TIME", "HARD MODE").any { it in fullUp }
+            ) {
+                return GameState.MAP_SELECT to detectedMap
+            }
+
+            // Main Menu (only when clearly on home menu, NOT Subject/Class/Map!)
+            if ("MAGIC SURVIVAL" in fullUp ||
+                ("START" in fullUp && listOf("RESEARCH", "BOOK", "SHOP", "PLAY").any { it in fullUp })
+            ) {
+                return GameState.MAIN_MENU to detectedMap
+            }
+
+            return null to detectedMap
+        }
     }
 }

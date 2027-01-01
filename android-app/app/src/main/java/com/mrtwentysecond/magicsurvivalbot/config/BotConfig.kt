@@ -15,6 +15,7 @@ data class BotConfig(
     val targetPackage: String = "com.vkslrzm.Zombie",
     val targetMap: String = "auto", // auto | depths | terra | terra_hard | artificial_ecosystem | other
     val autoSelectTargetMap: Boolean = true,
+    val autoSelectSubjectClass: Boolean = true,
     val autoLaunchGame: Boolean = true,
     val pauseOutsideGame: Boolean = true,
     val movementMode: String = "hybrid", // hybrid | cv_only | kiting_only
@@ -23,18 +24,19 @@ data class BotConfig(
     val upgradeStrategy: String = "adaptive", // adaptive | offense_cdr_crit_dmg | survival_first
     val prioritizeCdrCritDmg: Boolean = true,
     val adaptiveHeroStats: Boolean = true,
-    val kitingAngularSpeed: Float = 0.75f,
-    val kitingBlendWeight: Float = 0.22f,
+    val kitingAngularSpeed: Float = 0.42f,
+    val kitingBlendWeight: Float = 0.08f,
     val playerCenterX: Float = 0.50f,
     val playerCenterY: Float = 0.50f,
     val joystickAnchorX: Float = 0.50f,
     val joystickAnchorY: Float = 0.835f,
     val joystickRadiusRatio: Float = 0.145f,
     val steeringSmoothing: Float = 0.72f,
-    val dangerRadiusRatio: Float = 0.27f,
-    val enemyRepulsionWeight: Float = 3.2f,
-    val bulletRepulsionWeight: Float = 5.2f,
-    val orbAttractionWeight: Float = 2.6f,
+    val dangerRadiusRatio: Float = 0.21f,
+    val enemyRepulsionWeight: Float = 2.9f,
+    val bulletRepulsionWeight: Float = 5.6f,
+    val orbAttractionWeight: Float = 3.8f,
+    val chestAttractionWeight: Float = 6.2f,
     val analysisWidth: Int = 360,
     val loopIntervalMs: Long = 90L,
     val hudTopMaskRatio: Float = 0.11f,
@@ -72,6 +74,7 @@ data class BotConfig(
         root.put("target_package", targetPackage)
         root.put("target_map", targetMap)
         root.put("auto_select_target_map", autoSelectTargetMap)
+        root.put("auto_select_subject_class", autoSelectSubjectClass)
         root.put("auto_launch_game", autoLaunchGame)
         root.put("pause_outside_game", pauseOutsideGame)
         root.put("movement_mode", movementMode)
@@ -90,6 +93,7 @@ data class BotConfig(
         root.put("enemy_repulsion_weight", enemyRepulsionWeight.toDouble())
         root.put("bullet_repulsion_weight", bulletRepulsionWeight.toDouble())
         root.put("orb_attraction_weight", orbAttractionWeight.toDouble())
+        root.put("chest_attraction_weight", chestAttractionWeight.toDouble())
         root.put("analysis_width", analysisWidth)
         root.put("loop_interval_ms", loopIntervalMs)
         root.put("auto_pick_upgrade", autoPickUpgrade)
@@ -112,7 +116,7 @@ data class BotConfig(
     companion object {
         private const val PREFS_NAME = "ms_autobot_prefs"
         private const val KEY_CONFIG_JSON = "config_json"
-        const val CURRENT_CONFIG_VERSION = 3
+        const val CURRENT_CONFIG_VERSION = 4
 
         // Prioritizes Cooldown Reduction (Fast Casting), CRIT Rate (Snipe), Damage (Intelligence) + top skills
         val DEFAULT_MAGIC_PRIORITY = listOf(
@@ -146,12 +150,12 @@ data class BotConfig(
             rawRadiusRatio: Float
         ): Pair<Float, Float> {
             val def = BotConfig()
-            val migratedAnchorY = if (savedVersion < CURRENT_CONFIG_VERSION && rawAnchorY in 0.72f..0.76f) {
+            val migratedAnchorY = if (savedVersion < 3 && rawAnchorY in 0.72f..0.76f) {
                 def.joystickAnchorY
             } else {
                 rawAnchorY
             }
-            val migratedRadius = if (savedVersion < CURRENT_CONFIG_VERSION && rawRadiusRatio in 0.155f..0.165f) {
+            val migratedRadius = if (savedVersion < 3 && rawRadiusRatio in 0.155f..0.165f) {
                 def.joystickRadiusRatio
             } else {
                 rawRadiusRatio
@@ -167,10 +171,19 @@ data class BotConfig(
             val rawRadius = root.optDouble("joystick_radius_ratio", def.joystickRadiusRatio.toDouble()).toFloat()
             val (migratedAnchorY, migratedRadius) = migrateJoystickDefaults(savedVer, rawAnchorY, rawRadius)
 
+            // Auto-migrate v1.3's timid orb/kiting defaults to v1.4's purposeful Chest & Orb pursuit!
+            val rawKitingBlend = root.optDouble("kiting_blend_weight", def.kitingBlendWeight.toDouble()).toFloat()
+            val rawDangerR = root.optDouble("danger_radius_ratio", def.dangerRadiusRatio.toDouble()).toFloat()
+            val rawOrbW = root.optDouble("orb_attraction_weight", def.orbAttractionWeight.toDouble()).toFloat()
+            val kitingBlend = if (savedVer < CURRENT_CONFIG_VERSION && rawKitingBlend in 0.20f..0.25f) def.kitingBlendWeight else rawKitingBlend
+            val dangerR = if (savedVer < CURRENT_CONFIG_VERSION && rawDangerR in 0.26f..0.28f) def.dangerRadiusRatio else rawDangerR
+            val orbW = if (savedVer < CURRENT_CONFIG_VERSION && rawOrbW in 2.4f..2.8f) def.orbAttractionWeight else rawOrbW
+
             return BotConfig(
                 targetPackage = root.optString("target_package", def.targetPackage),
                 targetMap = root.optString("target_map", def.targetMap),
                 autoSelectTargetMap = root.optBoolean("auto_select_target_map", def.autoSelectTargetMap),
+                autoSelectSubjectClass = root.optBoolean("auto_select_subject_class", def.autoSelectSubjectClass),
                 autoLaunchGame = root.optBoolean("auto_launch_game", def.autoLaunchGame),
                 pauseOutsideGame = root.optBoolean("pause_outside_game", def.pauseOutsideGame),
                 movementMode = root.optString("movement_mode", def.movementMode),
@@ -180,15 +193,16 @@ data class BotConfig(
                 prioritizeCdrCritDmg = root.optBoolean("prioritize_cdr_crit_dmg", def.prioritizeCdrCritDmg),
                 adaptiveHeroStats = root.optBoolean("adaptive_hero_stats", def.adaptiveHeroStats),
                 kitingAngularSpeed = root.optDouble("kiting_angular_speed", def.kitingAngularSpeed.toDouble()).toFloat(),
-                kitingBlendWeight = root.optDouble("kiting_blend_weight", def.kitingBlendWeight.toDouble()).toFloat(),
+                kitingBlendWeight = kitingBlend,
                 joystickAnchorX = root.optDouble("joystick_anchor_x", def.joystickAnchorX.toDouble()).toFloat(),
                 joystickAnchorY = migratedAnchorY,
                 joystickRadiusRatio = migratedRadius,
                 steeringSmoothing = root.optDouble("steering_smoothing", def.steeringSmoothing.toDouble()).toFloat(),
-                dangerRadiusRatio = root.optDouble("danger_radius_ratio", def.dangerRadiusRatio.toDouble()).toFloat(),
+                dangerRadiusRatio = dangerR,
                 enemyRepulsionWeight = root.optDouble("enemy_repulsion_weight", def.enemyRepulsionWeight.toDouble()).toFloat(),
                 bulletRepulsionWeight = root.optDouble("bullet_repulsion_weight", def.bulletRepulsionWeight.toDouble()).toFloat(),
-                orbAttractionWeight = root.optDouble("orb_attraction_weight", def.orbAttractionWeight.toDouble()).toFloat(),
+                orbAttractionWeight = orbW,
+                chestAttractionWeight = root.optDouble("chest_attraction_weight", def.chestAttractionWeight.toDouble()).toFloat(),
                 analysisWidth = root.optInt("analysis_width", def.analysisWidth),
                 loopIntervalMs = root.optLong("loop_interval_ms", def.loopIntervalMs),
                 autoPickUpgrade = root.optBoolean("auto_pick_upgrade", def.autoPickUpgrade),

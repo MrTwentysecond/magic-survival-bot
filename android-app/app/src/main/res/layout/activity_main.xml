@@ -29,7 +29,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="MS AutoBot v1.3"
+                    android:text="MS AutoBot v1.4"
                     android:textColor="@color/text_primary"
                     android:textSize="24sp"
                     android:textStyle="bold" />
@@ -37,7 +37,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="100% Offline • Depths &amp; Terra Adaptif • Elak Peluru • Sapu Orb"
+                    android:text="100% Offline • Buru Chest &amp; Orb • Auto-Pick Magic • Depths &amp; Terra"
                     android:textColor="@color/accent_cyan"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -250,6 +250,14 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="Otomatis klik tombol Magic Combination saat menyala"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchAutoSelectSubjectClass"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Otomatis pilih Character &amp; Class di menu game (jika bukan Auto)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
             </LinearLayout>
