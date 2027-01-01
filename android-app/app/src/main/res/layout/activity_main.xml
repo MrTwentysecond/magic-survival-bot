@@ -29,7 +29,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="MS AutoBot"
+                    android:text="MS AutoBot v1.1"
                     android:textColor="@color/text_primary"
                     android:textSize="24sp"
                     android:textStyle="bold" />
@@ -37,9 +37,9 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="100% Offline • Tanpa Wi-Fi • Tanpa ADB"
+                    android:text="100% Offline • Elak Peluru • Sapu Orb • Analisis Status Hero"
                     android:textColor="@color/accent_cyan"
-                    android:textSize="12sp" />
+                    android:textSize="11sp" />
             </LinearLayout>
 
             <TextView
@@ -153,7 +153,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Tips POCO/HyperOS: jika Aksesibilitas terkunci ('Setelan terbatas'), buka Info Aplikasi MS AutoBot → ikon ⋮ kanan atas → Izinkan setelan terbatas."
+                    android:text="Tips POCO/HyperOS: jika Aksesibilitas terkunci ('Setelan terbatas'), buka Info Aplikasi MS AutoBot → titik tiga (⋮) kanan atas → Izinkan setelan terbatas."
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -232,7 +232,7 @@
                     android:layout_marginTop="10dp"
                     android:background="@drawable/bg_overlay_pill"
                     android:padding="10dp"
-                    android:text="Mode Auto: bot akan mendeteksi Character &amp; Class dari layar menu."
+                    android:text="Mode Auto: bot akan mendeteksi Character &amp; Class langsung dari layar menu game."
                     android:textColor="@color/accent_cyan"
                     android:textSize="12sp" />
 
@@ -255,7 +255,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Gameplay & Automation Card -->
+        <!-- Gameplay & Smart Level-Up Strategy Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -274,7 +274,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="3. Pengaturan Gerak &amp; Otomatisasi"
+                    android:text="3. Pengaturan Gerak &amp; Strategi Naik Level"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp"
                     android:textStyle="bold" />
@@ -283,7 +283,29 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="Mode Gerak"
+                    android:text="Strategi Pilih Skill saat Naik Level"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerUpgradeStrategy"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="4dp" />
+
+                <TextView
+                    android:id="@+id/tvStrategyDesc"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:textColor="@color/accent_emerald"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Mode Gerak Karakter"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
@@ -294,10 +316,18 @@
                     android:layout_marginTop="4dp" />
 
                 <TextView
+                    android:id="@+id/tvMoveModeDesc"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Pola Kiting"
+                    android:layout_marginTop="12dp"
+                    android:text="Pola Gerak Memutar (Kiting)"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
@@ -307,11 +337,49 @@
                     android:layout_height="44dp"
                     android:layout_marginTop="4dp" />
 
+                <TextView
+                    android:id="@+id/tvKitingDesc"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Cara Kontrol Joystick"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerJoystickStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="4dp" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchCdrCritDmg"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Utamakan Decrease Cooldown → CRIT Rate → Damage"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchAdaptiveStats"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Baca Status Hero (HP &amp; Stats) untuk bertahan hidup"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
                 <com.google.android.material.switchmaterial.SwitchMaterial
                     android:id="@+id/switchAutoPick"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
                     android:text="Auto-Pick Upgrade &amp; Artifact (ML Kit OCR Offline)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />

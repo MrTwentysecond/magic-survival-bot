@@ -8,6 +8,7 @@ import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import com.mrtwentysecond.magicsurvivalbot.config.BotConfig
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
 
@@ -18,7 +19,9 @@ class BotAccessibilityService : AccessibilityService() {
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var joystickHeldSinceMs = 0L
+    private var lastDispatchMs = 0L
     private var isGestureInFlight = false
+    private var microJitterSign = 1f
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -29,7 +32,6 @@ class BotAccessibilityService : AccessibilityService() {
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString().orEmpty()
             if (pkg.isBlank() || pkg == "com.android.systemui") return
-            // Ignore our own app only when it's just the floating overlay window
             if (pkg != packageName) {
                 currentForegroundPackage = pkg
                 val target = targetGamePackage
@@ -53,26 +55,48 @@ class BotAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Smoothly steer the floating virtual joystick in Magic Survival using Android's
-     * continuous StrokeDescription (`willContinue = true`) so the virtual thumb never lifts!
+     * Smoothly steer the virtual joystick in Magic Survival.
+     * Includes a 450ms anti-jam watchdog and guaranteed >=3px micro-motion so
+     * Xiaomi HyperOS / Android 14+ never stalls continuous strokes.
      */
-    fun steerJoystick(angleRad: Float, config: BotConfig, screenW: Int, screenH: Int, durationMs: Long = 115L) {
+    fun steerJoystick(angleRad: Float, config: BotConfig, screenW: Int, screenH: Int, durationMs: Long = 110L) {
         if (screenW <= 0 || screenH <= 0) return
 
-        val anchorX = (config.joystickAnchorX * screenW).coerceIn(20f, screenW - 20f)
-        val anchorY = (config.joystickAnchorY * screenH).coerceIn(20f, screenH - 20f)
+        val anchorX = (config.joystickAnchorX * screenW).coerceIn(24f, screenW - 24f)
+        val anchorY = (config.joystickAnchorY * screenH).coerceIn(24f, screenH - 24f)
         val radius = min(screenW, screenH) * config.joystickRadiusRatio
-        val targetX = (anchorX + cos(angleRad) * radius).coerceIn(16f, screenW - 16f)
-        val targetY = (anchorY + sin(angleRad) * radius).coerceIn(16f, screenH - 16f)
+        var targetX = (anchorX + cos(angleRad) * radius).coerceIn(16f, screenW - 16f)
+        var targetY = (anchorY + sin(angleRad) * radius).coerceIn(16f, screenH - 16f)
 
         mainHandler.post {
+            val now = System.currentTimeMillis()
+            // Watchdog: self-heal if system silently dropped a gesture callback!
+            if (isGestureInFlight && (now - lastDispatchMs) > 450L) {
+                isGestureInFlight = false
+                activeStroke = null
+            }
             if (isGestureInFlight) return@post
 
-            val now = System.currentTimeMillis()
-            val prev = activeStroke
+            // Rapid swipe fallback mode
+            if (config.joystickStyle == "swipe") {
+                releaseJoystickInternal()
+                val swipePath = Path().apply {
+                    moveTo(anchorX, anchorY)
+                    lineTo(targetX, targetY)
+                }
+                val swipeStroke = GestureDescription.StrokeDescription(
+                    swipePath,
+                    0L,
+                    durationMs.coerceIn(120L, 260L),
+                    false
+                )
+                dispatchTrackedGesture(swipeStroke, keepStroke = false, now = now)
+                return@post
+            }
 
-            // Periodically re-seat touch every 22s so Android doesn't hit max gesture chain limits
-            if (prev != null && (now - joystickHeldSinceMs) > 22_000L) {
+            // Continuous hold mode (willContinue = true)
+            val prev = activeStroke
+            if (prev != null && (now - joystickHeldSinceMs) > 18_000L) {
                 releaseJoystickInternal()
             }
 
@@ -83,37 +107,50 @@ class BotAccessibilityService : AccessibilityService() {
                     lineTo(targetX, targetY)
                 }
                 joystickHeldSinceMs = now
-                GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(60L), true)
+                GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(70L), true)
             } else {
+                // Guarantee >= 3px delta so Android/Unity always processes MOVE events
+                if (hypot(targetX - lastTouchX, targetY - lastTouchY) < 3f) {
+                    microJitterSign = -microJitterSign
+                    targetX = (targetX + microJitterSign * 3.5f).coerceIn(16f, screenW - 16f)
+                    targetY = (targetY + microJitterSign * 2.0f).coerceIn(16f, screenH - 16f)
+                }
                 val path = Path().apply {
                     moveTo(lastTouchX, lastTouchY)
-                    // Ensure non-zero move length or slight hold
                     lineTo(targetX, targetY)
                 }
-                currentPrev.continueStroke(path, 0L, durationMs.coerceAtLeast(60L), true)
+                currentPrev.continueStroke(path, 0L, durationMs.coerceAtLeast(70L), true)
             }
 
             lastTouchX = targetX
             lastTouchY = targetY
-            isGestureInFlight = true
+            dispatchTrackedGesture(nextStroke, keepStroke = true, now = now)
+        }
+    }
 
-            val gesture = GestureDescription.Builder().addStroke(nextStroke).build()
-            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    isGestureInFlight = false
-                    activeStroke = nextStroke
-                }
+    private fun dispatchTrackedGesture(
+        stroke: GestureDescription.StrokeDescription,
+        keepStroke: Boolean,
+        now: Long
+    ) {
+        isGestureInFlight = true
+        lastDispatchMs = now
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                isGestureInFlight = false
+                activeStroke = if (keepStroke) stroke else null
+            }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    isGestureInFlight = false
-                    activeStroke = null
-                }
-            }, null)
-
-            if (!dispatched) {
+            override fun onCancelled(gestureDescription: GestureDescription?) {
                 isGestureInFlight = false
                 activeStroke = null
             }
+        }, null)
+
+        if (!ok) {
+            isGestureInFlight = false
+            activeStroke = null
         }
     }
 

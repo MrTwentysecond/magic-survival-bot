@@ -17,22 +17,27 @@ data class BotConfig(
     val pauseOutsideGame: Boolean = true,
     val movementMode: String = "hybrid", // hybrid | cv_only | kiting_only
     val kitingPattern: String = "circle", // circle | figure8
-    val kitingAngularSpeed: Float = 0.85f,
-    val kitingBlendWeight: Float = 0.30f,
+    val joystickStyle: String = "continuous", // continuous | swipe
+    val upgradeStrategy: String = "adaptive", // adaptive | offense_cdr_crit_dmg | survival_first
+    val prioritizeCdrCritDmg: Boolean = true,
+    val adaptiveHeroStats: Boolean = true,
+    val kitingAngularSpeed: Float = 0.75f,
+    val kitingBlendWeight: Float = 0.22f,
     val playerCenterX: Float = 0.50f,
     val playerCenterY: Float = 0.50f,
     val joystickAnchorX: Float = 0.50f,
     val joystickAnchorY: Float = 0.84f,
-    val joystickRadiusRatio: Float = 0.15f,
-    val steeringSmoothing: Float = 0.65f,
-    val dangerRadiusRatio: Float = 0.28f,
+    val joystickRadiusRatio: Float = 0.16f,
+    val steeringSmoothing: Float = 0.72f,
+    val dangerRadiusRatio: Float = 0.27f,
     val enemyRepulsionWeight: Float = 3.2f,
-    val orbAttractionWeight: Float = 1.25f,
+    val bulletRepulsionWeight: Float = 5.2f,
+    val orbAttractionWeight: Float = 2.6f,
     val analysisWidth: Int = 360,
-    val loopIntervalMs: Long = 95L,
-    val hudTopMaskRatio: Float = 0.12f,
-    val hudBottomMaskRatio: Float = 0.06f,
-    val playerMaskRadiusRatio: Float = 0.085f,
+    val loopIntervalMs: Long = 90L,
+    val hudTopMaskRatio: Float = 0.11f,
+    val hudBottomMaskRatio: Float = 0.05f,
+    val playerMaskRadiusRatio: Float = 0.075f,
     val autoPickUpgrade: Boolean = true,
     val autoRestart: Boolean = true,
     val preferMagicCombination: Boolean = true,
@@ -66,6 +71,10 @@ data class BotConfig(
         root.put("pause_outside_game", pauseOutsideGame)
         root.put("movement_mode", movementMode)
         root.put("kiting_pattern", kitingPattern)
+        root.put("joystick_style", joystickStyle)
+        root.put("upgrade_strategy", upgradeStrategy)
+        root.put("prioritize_cdr_crit_dmg", prioritizeCdrCritDmg)
+        root.put("adaptive_hero_stats", adaptiveHeroStats)
         root.put("kiting_angular_speed", kitingAngularSpeed.toDouble())
         root.put("kiting_blend_weight", kitingBlendWeight.toDouble())
         root.put("joystick_anchor_x", joystickAnchorX.toDouble())
@@ -74,6 +83,7 @@ data class BotConfig(
         root.put("steering_smoothing", steeringSmoothing.toDouble())
         root.put("danger_radius_ratio", dangerRadiusRatio.toDouble())
         root.put("enemy_repulsion_weight", enemyRepulsionWeight.toDouble())
+        root.put("bullet_repulsion_weight", bulletRepulsionWeight.toDouble())
         root.put("orb_attraction_weight", orbAttractionWeight.toDouble())
         root.put("analysis_width", analysisWidth)
         root.put("loop_interval_ms", loopIntervalMs)
@@ -98,22 +108,25 @@ data class BotConfig(
         private const val PREFS_NAME = "ms_autobot_prefs"
         private const val KEY_CONFIG_JSON = "config_json"
 
+        // Prioritizes Cooldown Reduction (Fast Casting), CRIT Rate (Snipe), Damage (Intelligence) + top skills
         val DEFAULT_MAGIC_PRIORITY = listOf(
+            "Fast Casting", "Snipe", "Intelligence", "Haste",
             "Electric Zone", "Spirit", "Flash Shock", "Blizzard", "Tsunami",
             "Satellite", "Cyclone", "Arcane Ray", "Magic Bolt", "Energy Bolt",
-            "Incineration", "Frost Nova", "Lava Zone", "Intelligence",
-            "Fast Casting", "Haste", "Vitality", "Explorer", "Snipe",
-            "Concentration", "Arcane Effuse"
+            "Incineration", "Frost Nova", "Lava Zone",
+            "Vitality", "Explorer", "Concentration", "Arcane Effuse"
         )
 
+        // Prioritizes CDR (Accelerator, Ouroboros, Black Cat), CRIT (Widowmaker, Joker, Ballista), Damage (Titan, Gaia, Magic Sword)
         val DEFAULT_ARTIFACT_PRIORITY = listOf(
-            "Gaia", "Titan's Power", "Accelerator", "List", "Cube",
-            "Holy Chest", "Reaper's Scythe", "Merlin's Cloak", "Magic Sword",
-            "Ouroboros", "DNA", "Uranium", "Joker", "Ballista",
-            "Executioner's Axe", "Spiderweb", "Clockwork", "Force Field"
+            "Accelerator", "Ouroboros", "Black Cat",
+            "Widowmaker", "Joker", "Ballista", "Radar", "Target",
+            "Titan's Power", "Gaia", "Magic Sword", "Dragon's Heart",
+            "List", "Cube", "Holy Chest", "Reaper's Scythe", "Merlin's Cloak",
+            "DNA", "Uranium", "Executioner's Axe", "Spiderweb", "Clockwork", "Force Field"
         )
 
-        val DEFAULT_AVOID_LIST = listOf("Cloaking", "Shield")
+        val DEFAULT_AVOID_LIST = listOf("Cloaking")
 
         val DEFAULT_UPGRADE_CARDS = listOf(
             NormRect(0.10f, 0.24f, 0.90f, 0.41f),
@@ -130,6 +143,10 @@ data class BotConfig(
                 pauseOutsideGame = root.optBoolean("pause_outside_game", def.pauseOutsideGame),
                 movementMode = root.optString("movement_mode", def.movementMode),
                 kitingPattern = root.optString("kiting_pattern", def.kitingPattern),
+                joystickStyle = root.optString("joystick_style", def.joystickStyle),
+                upgradeStrategy = root.optString("upgrade_strategy", def.upgradeStrategy),
+                prioritizeCdrCritDmg = root.optBoolean("prioritize_cdr_crit_dmg", def.prioritizeCdrCritDmg),
+                adaptiveHeroStats = root.optBoolean("adaptive_hero_stats", def.adaptiveHeroStats),
                 kitingAngularSpeed = root.optDouble("kiting_angular_speed", def.kitingAngularSpeed.toDouble()).toFloat(),
                 kitingBlendWeight = root.optDouble("kiting_blend_weight", def.kitingBlendWeight.toDouble()).toFloat(),
                 joystickAnchorX = root.optDouble("joystick_anchor_x", def.joystickAnchorX.toDouble()).toFloat(),
@@ -138,6 +155,7 @@ data class BotConfig(
                 steeringSmoothing = root.optDouble("steering_smoothing", def.steeringSmoothing.toDouble()).toFloat(),
                 dangerRadiusRatio = root.optDouble("danger_radius_ratio", def.dangerRadiusRatio.toDouble()).toFloat(),
                 enemyRepulsionWeight = root.optDouble("enemy_repulsion_weight", def.enemyRepulsionWeight.toDouble()).toFloat(),
+                bulletRepulsionWeight = root.optDouble("bullet_repulsion_weight", def.bulletRepulsionWeight.toDouble()).toFloat(),
                 orbAttractionWeight = root.optDouble("orb_attraction_weight", def.orbAttractionWeight.toDouble()).toFloat(),
                 analysisWidth = root.optInt("analysis_width", def.analysisWidth),
                 loopIntervalMs = root.optLong("loop_interval_ms", def.loopIntervalMs),

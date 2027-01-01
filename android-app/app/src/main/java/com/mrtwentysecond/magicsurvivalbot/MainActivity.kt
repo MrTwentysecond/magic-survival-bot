@@ -29,8 +29,46 @@ class MainActivity : AppCompatActivity() {
     private lateinit var config: BotConfig
     private var suppressListeners = false
 
-    private val moveModes = listOf("hybrid", "cv_only", "kiting_only")
-    private val kitingPatterns = listOf("circle", "figure8")
+    private val moveModeKeys = listOf("hybrid", "cv_only", "kiting_only")
+    private val moveModeLabels = listOf(
+        "Otomatis Cerdas (Hindar + Ambil Orb + Muter) ★",
+        "Fokus Hindar & Ambil Orb Saja",
+        "Pola Muter Saja (Ringan)"
+    )
+    private val moveModeDescs = listOf(
+        "Rekomendasi: menghindari musuh/peluru, menyapu mana orb, sekaligus memutar agar tidak diam.",
+        "Murni bereaksi ke posisi musuh, peluru merah, dan mana orb tanpa pola memutar tambahan.",
+        "Hanya menggerakkan Hero memutar sesuai pola tanpa analisis musuh/orb (paling hemat baterai)."
+    )
+
+    private val kitingKeys = listOf("circle", "figure8")
+    private val kitingLabels = listOf(
+        "Melingkar (Bulat Stabil)",
+        "Angka 8 (Zig-Zag Memecah Musuh)"
+    )
+    private val kitingDescs = listOf(
+        "Hero berputar melingkar stabil untuk mengumpulkan musuh di belakang dan mengambil orb.",
+        "Hero bergerak membentuk angka 8 agar kepungan musuh dan tembakan laser lebih mudah dipecah."
+    )
+
+    private val strategyKeys = listOf("adaptive", "offense_cdr_crit_dmg", "survival_first")
+    private val strategyLabels = listOf(
+        "Adaptif Cerdas (Baca Status Hero + CDR/CRIT/DMG) ★",
+        "Fokus Serangan (Cooldown → CRIT → Damage)",
+        "Fokus Bertahan Hidup (HP / Def / Speed / Shield)"
+    )
+    private val strategyDescs = listOf(
+        "Rekomendasi: baca HP & statistik Hero. Saat aman utamakan Cooldown→CRIT→Damage; saat HP kritis otomatis cari Def/HP/Speed/Shield!",
+        "Selalu utamakan pengurangan Cooldown skill, CRIT Rate, lalu Damage/ATK di setiap naik level.",
+        "Utamakan keselamatan: tambah Max HP, Shield, Recovery, Evasion, Movement Speed, dan Freeze."
+    )
+
+    private val joystickKeys = listOf("continuous", "swipe")
+    private val joystickLabels = listOf(
+        "Geser Mulus Terus-Menerus ★",
+        "Geser Cepat Berulang (Alternatif jika macet)"
+    )
+
     private var currentUltimateOptions: List<String> = listOf("Otomatis")
 
     private val projectionLauncher = registerForActivityResult(
@@ -43,7 +81,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(BotForegroundService.EXTRA_RESULT_DATA, result.data)
             }
             ContextCompat.startForegroundService(this, intent)
-            Toast.makeText(this, "Floating Bot aktif!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Floating Bot v1.1 aktif!", Toast.LENGTH_SHORT).show()
             updateStatusUI()
         } else {
             Toast.makeText(this, "Izin rekam layar dibatalkan.", Toast.LENGTH_SHORT).show()
@@ -52,7 +90,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* optional on Android 13+ */ }
+    ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,8 +122,10 @@ class MainActivity : AppCompatActivity() {
     private fun setupSpinners() {
         binding.spinnerSubject.adapter = simpleAdapter(UltimatePlanner.ALL_SUBJECTS)
         binding.spinnerClass.adapter = simpleAdapter(UltimatePlanner.ALL_CLASSES)
-        binding.spinnerMoveMode.adapter = simpleAdapter(moveModes)
-        binding.spinnerKiting.adapter = simpleAdapter(kitingPatterns)
+        binding.spinnerUpgradeStrategy.adapter = simpleAdapter(strategyLabels)
+        binding.spinnerMoveMode.adapter = simpleAdapter(moveModeLabels)
+        binding.spinnerKiting.adapter = simpleAdapter(kitingLabels)
+        binding.spinnerJoystickStyle.adapter = simpleAdapter(joystickLabels)
     }
 
     private fun simpleAdapter(items: List<String>): ArrayAdapter<String> =
@@ -104,9 +144,22 @@ class MainActivity : AppCompatActivity() {
         binding.switchOvermindDem.isChecked = config.autoPrioritizeOvermindDem
         binding.switchAutoComboBtn.isChecked = config.autoTriggerCombinationButton
 
-        binding.spinnerMoveMode.setSelection(moveModes.indexOf(config.movementMode).coerceAtLeast(0))
-        binding.spinnerKiting.setSelection(kitingPatterns.indexOf(config.kitingPattern).coerceAtLeast(0))
+        val stratIdx = strategyKeys.indexOf(config.upgradeStrategy).coerceAtLeast(0)
+        val modeIdx = moveModeKeys.indexOf(config.movementMode).coerceAtLeast(0)
+        val kiteIdx = kitingKeys.indexOf(config.kitingPattern).coerceAtLeast(0)
+        val joyIdx = joystickKeys.indexOf(config.joystickStyle).coerceAtLeast(0)
 
+        binding.spinnerUpgradeStrategy.setSelection(stratIdx)
+        binding.spinnerMoveMode.setSelection(modeIdx)
+        binding.spinnerKiting.setSelection(kiteIdx)
+        binding.spinnerJoystickStyle.setSelection(joyIdx)
+
+        binding.tvStrategyDesc.text = strategyDescs[stratIdx]
+        binding.tvMoveModeDesc.text = moveModeDescs[modeIdx]
+        binding.tvKitingDesc.text = kitingDescs[kiteIdx]
+
+        binding.switchCdrCritDmg.isChecked = config.prioritizeCdrCritDmg
+        binding.switchAdaptiveStats.isChecked = config.adaptiveHeroStats
         binding.switchAutoPick.isChecked = config.autoPickUpgrade
         binding.switchAutoRestart.isChecked = config.autoRestart
         binding.switchAutoLaunch.isChecked = config.autoLaunchGame
@@ -148,11 +201,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnGrantOverlay.setOnClickListener {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
             )
-            startActivity(intent)
         }
 
         binding.btnStartStopBot.setOnClickListener {
@@ -207,6 +258,9 @@ class MainActivity : AppCompatActivity() {
                     refreshUltimateOptions(subject, cls, prevPref)
                     suppressListeners = false
                 }
+                binding.tvStrategyDesc.text = strategyDescs[binding.spinnerUpgradeStrategy.selectedItemPosition]
+                binding.tvMoveModeDesc.text = moveModeDescs[binding.spinnerMoveMode.selectedItemPosition]
+                binding.tvKitingDesc.text = kitingDescs[binding.spinnerKiting.selectedItemPosition]
                 persistQuickControls()
             }
 
@@ -216,14 +270,18 @@ class MainActivity : AppCompatActivity() {
         binding.spinnerSubject.onItemSelectedListener = spinnerListener
         binding.spinnerClass.onItemSelectedListener = spinnerListener
         binding.spinnerUltimate.onItemSelectedListener = spinnerListener
+        binding.spinnerUpgradeStrategy.onItemSelectedListener = spinnerListener
         binding.spinnerMoveMode.onItemSelectedListener = spinnerListener
         binding.spinnerKiting.onItemSelectedListener = spinnerListener
+        binding.spinnerJoystickStyle.onItemSelectedListener = spinnerListener
 
         val switchListener = { _: View, _: Boolean ->
             if (!suppressListeners) persistQuickControls()
         }
         binding.switchOvermindDem.setOnCheckedChangeListener(switchListener)
         binding.switchAutoComboBtn.setOnCheckedChangeListener(switchListener)
+        binding.switchCdrCritDmg.setOnCheckedChangeListener(switchListener)
+        binding.switchAdaptiveStats.setOnCheckedChangeListener(switchListener)
         binding.switchAutoPick.setOnCheckedChangeListener(switchListener)
         binding.switchAutoRestart.setOnCheckedChangeListener(switchListener)
         binding.switchAutoLaunch.setOnCheckedChangeListener(switchListener)
@@ -263,8 +321,12 @@ class MainActivity : AppCompatActivity() {
             preferredUltimate = prefUlt,
             autoPrioritizeOvermindDem = binding.switchOvermindDem.isChecked,
             autoTriggerCombinationButton = binding.switchAutoComboBtn.isChecked,
-            movementMode = moveModes[binding.spinnerMoveMode.selectedItemPosition],
-            kitingPattern = kitingPatterns[binding.spinnerKiting.selectedItemPosition],
+            upgradeStrategy = strategyKeys[binding.spinnerUpgradeStrategy.selectedItemPosition],
+            movementMode = moveModeKeys[binding.spinnerMoveMode.selectedItemPosition],
+            kitingPattern = kitingKeys[binding.spinnerKiting.selectedItemPosition],
+            joystickStyle = joystickKeys[binding.spinnerJoystickStyle.selectedItemPosition],
+            prioritizeCdrCritDmg = binding.switchCdrCritDmg.isChecked,
+            adaptiveHeroStats = binding.switchAdaptiveStats.isChecked,
             autoPickUpgrade = binding.switchAutoPick.isChecked,
             autoRestart = binding.switchAutoRestart.isChecked,
             autoLaunchGame = binding.switchAutoLaunch.isChecked,

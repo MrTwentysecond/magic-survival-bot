@@ -8,6 +8,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.mrtwentysecond.magicsurvivalbot.config.BotConfig
 import com.mrtwentysecond.magicsurvivalbot.config.NormRect
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.max
@@ -22,18 +23,20 @@ data class UpgradeChoice(
 
 class UpgradeSelector(
     private var config: BotConfig,
-    private var planner: UltimatePlanner
+    private var planner: UltimatePlanner,
+    private var advisor: HeroStatAdvisor = HeroStatAdvisor()
 ) {
     private val recognizer: TextRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    fun update(newConfig: BotConfig, newPlanner: UltimatePlanner) {
+    fun update(newConfig: BotConfig, newPlanner: UltimatePlanner, newAdvisor: HeroStatAdvisor = advisor) {
         config = newConfig
         planner = newPlanner
+        advisor = newAdvisor
     }
 
-    suspend fun readRegionText(bitmap: Bitmap, rect: NormRect): String {
+    suspend fun readRegionText(bitmap: Bitmap, rect: NormRect, timeoutMs: Long = 1000L): String {
         val w = bitmap.width
         val h = bitmap.height
         val x1 = (rect.x1 * w).toInt().coerceIn(0, max(0, w - 2))
@@ -42,7 +45,7 @@ class UpgradeSelector(
         val y2 = (rect.y2 * h).toInt().coerceIn(y1 + 1, h)
         val crop = Bitmap.createBitmap(bitmap, x1, y1, x2 - x1, y2 - y1)
         return try {
-            recognizeBitmap(crop)
+            withTimeoutOrNull(timeoutMs) { recognizeBitmap(crop) } ?: ""
         } finally {
             crop.recycle()
         }
@@ -55,7 +58,7 @@ class UpgradeSelector(
                 .addOnSuccessListener { result ->
                     if (cont.isActive) {
                         val cleaned = result.text
-                            .replace(Regex("[^A-Za-z0-9'\\s\\-+:]"), " ")
+                            .replace(Regex("[^A-Za-z0-9'%\\s\\-+:]"), " ")
                             .replace(Regex("\\s+"), " ")
                             .trim()
                         cont.resume(cleaned)
@@ -64,18 +67,16 @@ class UpgradeSelector(
                 .addOnFailureListener {
                     if (cont.isActive) cont.resume("")
                 }
+                .addOnCanceledListener {
+                    if (cont.isActive) cont.resume("")
+                }
         }
 
     suspend fun chooseUpgrade(bitmap: Bitmap, state: GameState): UpgradeChoice {
         val texts = ArrayList<String>(config.upgradeCards.size)
         for (card in config.upgradeCards) {
-            val titleBox = NormRect(
-                card.x1,
-                card.y1,
-                card.x2,
-                card.y1 + (card.y2 - card.y1) * 0.62f
-            )
-            texts.add(readRegionText(bitmap, titleBox))
+            // Read FULL card (title + description!) so we detect Cooldown/CRIT/Damage/Survival effects
+            texts.add(readRegionText(bitmap, card, timeoutMs = 1100L))
         }
         return scoreCardTexts(texts, state)
     }
@@ -101,11 +102,15 @@ class UpgradeSelector(
 
         val avoidList = config.avoidList.filter { it.lowercase(Locale.ROOT) !in ultLow }
         val totalPriorities = max(1, priorityList.size)
+        val tacticalWeights = advisor.evaluateNeeds(
+            strategy = config.upgradeStrategy,
+            prioritizeCdrCritDmg = config.prioritizeCdrCritDmg,
+            adaptiveEnabled = config.adaptiveHeroStats
+        )
 
         var bestIdx = -1
         var bestScore = Float.NEGATIVE_INFINITY
-        var bestName: String? = null
-        var bestForUlt = false
+        var bestReason = ""
         val avoidedIndices = HashSet<Int>()
 
         for ((idx, rawText) in cardTexts.withIndex()) {
@@ -115,24 +120,35 @@ class UpgradeSelector(
             val (matchName, pIdx, ratio) = bestMatch(rawText, priorityList)
             val forUlt = matchName != null && matchName.lowercase(Locale.ROOT) in ultLow
 
-            val score = when {
-                isAvoided && !forUlt -> {
+            // Tactical Hero Stat Advisor bonus (CDR > CRIT > Damage, or Survival/Speed when low HP!)
+            val (tacticalBonus, tacticalTag) = advisor.scoreCardDescription(rawText, tacticalWeights)
+
+            val baseScore = when {
+                isAvoided && !forUlt && tacticalBonus < 240f -> {
                     avoidedIndices.add(idx)
                     -100f
                 }
                 matchName != null -> {
-                    val rankScore = (totalPriorities - pIdx) * 10f
-                    val ultBonus = if (forUlt) 500f else 0f
+                    val rankScore = (totalPriorities - pIdx) * 8f
+                    val ultBonus = if (forUlt) 520f else 0f
                     ultBonus + rankScore + ratio * 5f
                 }
                 else -> 0f
             }
 
-            if (score > bestScore) {
-                bestScore = score
+            val totalScore = if (baseScore < 0f) baseScore else baseScore + tacticalBonus
+
+            if (totalScore > bestScore) {
+                bestScore = totalScore
                 bestIdx = idx
-                bestName = matchName
-                bestForUlt = forUlt
+                val ultName = planner.activeDetection.targetUltimate?.name
+                bestReason = when {
+                    forUlt && ultName != null -> "Ult[$ultName] -> $matchName"
+                    tacticalTag.isNotEmpty() && matchName != null -> "$tacticalTag ($matchName)"
+                    tacticalTag.isNotEmpty() -> "Fokus $tacticalTag"
+                    matchName != null -> "Prioritas -> $matchName"
+                    else -> ""
+                }
             }
         }
 
@@ -142,12 +158,7 @@ class UpgradeSelector(
 
         if (bestIdx >= 0 && bestScore > 0f) {
             chosenIdx = bestIdx
-            val ultName = planner.activeDetection.targetUltimate?.name
-            reason = if (bestForUlt && ultName != null) {
-                "Ultimate [$ultName] -> $bestName"
-            } else {
-                "Prioritas -> $bestName"
-            }
+            reason = bestReason.ifEmpty { "Kartu #$chosenIdx" }
         } else {
             val fallback = config.fallbackCardIndex.coerceIn(0, max(0, cards.size - 1))
             val nonAvoided = cardTexts.indices.filter { it !in avoidedIndices }
@@ -156,7 +167,7 @@ class UpgradeSelector(
                 nonAvoided.isNotEmpty() -> nonAvoided.first()
                 else -> fallback
             }
-            reason = "Fallback kartu #$chosenIdx"
+            reason = "Fallback #$chosenIdx"
         }
 
         val box = cards[min(chosenIdx, cards.size - 1)]

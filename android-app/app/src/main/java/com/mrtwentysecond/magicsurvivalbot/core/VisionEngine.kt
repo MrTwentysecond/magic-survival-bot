@@ -15,7 +15,8 @@ enum class GameState {
     CHEST_OR_ARTIFACT,
     ULTIMATE_UNLOCK,
     GAME_OVER,
-    MAIN_MENU
+    MAIN_MENU,
+    PAUSE_STATS
 }
 
 data class DetectedCluster(
@@ -23,7 +24,8 @@ data class DetectedCluster(
     val y: Float,
     val distance: Float,
     val weight: Float,
-    val count: Int
+    val count: Int,
+    val isHealing: Boolean = false
 )
 
 data class FrameAnalysis(
@@ -33,13 +35,19 @@ data class FrameAnalysis(
     val playerX: Float,
     val playerY: Float,
     val enemies: List<DetectedCluster> = emptyList(),
+    val bullets: List<DetectedCluster> = emptyList(),
     val orbs: List<DetectedCluster> = emptyList(),
+    val heroHpRatio: Float? = null,
     val combinationReady: Boolean = false
 )
 
 /**
- * High-speed pure-Kotlin computer vision engine tuned for Magic Survival on Android.
- * Runs in ~4-8 ms per 360px-wide frame without needing external native OpenCV binaries.
+ * High-speed pure-Kotlin computer vision engine tuned directly against real
+ * Magic Survival POCO F6 gameplay recordings:
+ * - Detects red-cored enemies & red-adjacent dark swarms (no false positives on dark floors!)
+ * - Detects fast white-core + crimson-halo enemy lasers/bullets & red AoE warning rings
+ * - Detects blue, gold/orange, pink/magenta, and green healing/mana orbs
+ * - Reads live Hero HP bar percentage right below the player sprite
  */
 class VisionEngine(private var config: BotConfig) {
 
@@ -82,16 +90,55 @@ class VisionEngine(private var config: BotConfig) {
             )
         }
 
-        val (enemies, orbs) = scanPlayfield(pixelBuffer, w, h, px, py)
+        val hpRatio = readHeroHpBar(pixelBuffer, w, h)
+        val scan = scanPlayfield(pixelBuffer, w, h, px, py)
         return FrameAnalysis(
             state = GameState.PLAYING,
             width = w,
             height = h,
             playerX = px,
             playerY = py,
-            enemies = enemies,
-            orbs = orbs
+            enemies = scan.enemies,
+            bullets = scan.bullets,
+            orbs = scan.orbs,
+            heroHpRatio = hpRatio
         )
+    }
+
+    /**
+     * Read the bright green/yellow-white horizontal HP bar directly beneath the character sprite.
+     * Returns 0.0..1.0 if visible, or null if occluded by spells.
+     */
+    private fun readHeroHpBar(pixels: IntArray, w: Int, h: Int): Float? {
+        val xStart = (0.465f * w).toInt().coerceIn(0, w - 1)
+        val xEnd = (0.535f * w).toInt().coerceIn(xStart + 4, w - 1)
+        val yStart = (0.520f * h).toInt().coerceIn(0, h - 1)
+        val yEnd = (0.542f * h).toInt().coerceIn(yStart + 1, h - 1)
+
+        var bestRow = -1
+        var bestLitCount = 0
+        for (y in yStart..yEnd) {
+            val row = y * w
+            var lit = 0
+            for (x in xStart..xEnd) {
+                val c = pixels[row + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                // HP bar is bright pale-yellow/green (high R & G, moderate B)
+                if (g >= 175 && r >= 140 && g >= b + 20) {
+                    lit++
+                }
+            }
+            if (lit > bestLitCount) {
+                bestLitCount = lit
+                bestRow = y
+            }
+        }
+
+        if (bestRow < 0 || bestLitCount < 4) return null
+        val barWidth = max(1f, (xEnd - xStart) * 0.72f)
+        return (bestLitCount.toFloat() / barWidth).coerceIn(0.08f, 1.0f)
     }
 
     fun isMagicCombinationReady(pixels: IntArray, w: Int, h: Int): Boolean {
@@ -109,11 +156,7 @@ class VisionEngine(private var config: BotConfig) {
             for (x in x1..x2 step 2) {
                 totalCount++
                 Color.colorToHSV(pixels[row + x], hsv)
-                val hue = hsv[0]
-                val sat = hsv[1]
-                val v = hsv[2]
-                // Active Magic Combination pentagram/star glows vivid pink/magenta/red or bright gold
-                val isGlow = sat >= 0.45f && v >= 0.55f && (hue >= 275f || hue <= 62f)
+                val isGlow = hsv[1] >= 0.45f && hsv[2] >= 0.55f && (hsv[0] >= 275f || hsv[0] <= 62f)
                 if (isGlow) glowCount++
             }
         }
@@ -136,6 +179,9 @@ class VisionEngine(private var config: BotConfig) {
         if ("GAME OVER" in goUp || "GAME OVER" in bannerUp || "RESULT" in goUp || "RETRY" in goUp) {
             return GameState.GAME_OVER
         }
+        if ("PAUSED" in bannerUp || "STATUS" in bannerUp || "COOLDOWN" in goUp) {
+            return GameState.PAUSE_STATS
+        }
         if (listOf("ARTIFACT", "TREASURE", "CHEST", "RELIC", "MERCHANT").any { it in bannerUp }) {
             return GameState.CHEST_OR_ARTIFACT
         }
@@ -146,26 +192,22 @@ class VisionEngine(private var config: BotConfig) {
             return GameState.MAIN_MENU
         }
 
-        // Visual card-border check (works even before OCR runs)
-        var strongCards = 0
-        for (card in config.upgradeCards) {
-            if (cardBorderStrength(pixels, w, h, card) >= 78f) {
-                strongCards++
+        // Strict visual card-border check (prevents false LEVEL_UP triggers during bright combat!)
+        val marginMean = regionMeanLuma(pixels, w, h, 0.01f, 0.24f, 0.08f, 0.78f)
+        if (marginMean < 72f) {
+            var strongCards = 0
+            for (card in config.upgradeCards) {
+                if (cardBorderStrength(pixels, w, h, card) >= 92f) {
+                    strongCards++
+                }
             }
-        }
-        if (strongCards >= 2) {
-            return if (hasGoldBanner(pixels, w, h)) {
-                GameState.CHEST_OR_ARTIFACT
-            } else {
-                GameState.LEVEL_UP
+            if (strongCards >= 3) {
+                return if (hasGoldBanner(pixels, w, h)) {
+                    GameState.CHEST_OR_ARTIFACT
+                } else {
+                    GameState.LEVEL_UP
+                }
             }
-        }
-
-        // Dark result screen heuristic
-        val arenaMean = regionMeanLuma(pixels, w, h, 0.15f, 0.25f, 0.85f, 0.72f)
-        val confirmMean = regionMeanLuma(pixels, w, h, 0.30f, 0.80f, 0.70f, 0.88f)
-        if (arenaMean < 28f && confirmMean > 52f) {
-            return GameState.GAME_OVER
         }
 
         return GameState.PLAYING
@@ -181,16 +223,27 @@ class VisionEngine(private var config: BotConfig) {
         if (rw < 16 || rh < 16) return 0f
 
         var borderSum = 0f
+        var borderBrightHits = 0
         var borderCnt = 0
         for (x in x1..x2 step 3) {
-            borderSum += luma(pixels[y1 * w + x]) + luma(pixels[y2 * w + x])
+            val lTop = luma(pixels[y1 * w + x])
+            val lBot = luma(pixels[y2 * w + x])
+            borderSum += lTop + lBot
+            if (lTop > 110f) borderBrightHits++
+            if (lBot > 110f) borderBrightHits++
             borderCnt += 2
         }
         for (y in y1..y2 step 3) {
-            borderSum += luma(pixels[y * w + x1]) + luma(pixels[y * w + x2])
+            val lLeft = luma(pixels[y * w + x1])
+            val lRight = luma(pixels[y * w + x2])
+            borderSum += lLeft + lRight
+            if (lLeft > 110f) borderBrightHits++
+            if (lRight > 110f) borderBrightHits++
             borderCnt += 2
         }
         val borderMean = if (borderCnt > 0) borderSum / borderCnt else 0f
+        val borderCoverage = if (borderCnt > 0) borderBrightHits.toFloat() / borderCnt else 0f
+        if (borderCoverage < 0.55f) return 0f
 
         var innerSum = 0f
         var innerCnt = 0
@@ -205,7 +258,7 @@ class VisionEngine(private var config: BotConfig) {
         }
         val innerMean = if (innerCnt > 0) innerSum / innerCnt else 0f
         val contrast = max(0f, borderMean - innerMean)
-        return borderMean * 0.65f + contrast * 1.15f
+        return borderMean * 0.55f + contrast * 1.1f
     }
 
     private fun hasGoldBanner(pixels: IntArray, w: Int, h: Int): Boolean {
@@ -254,40 +307,49 @@ class VisionEngine(private var config: BotConfig) {
         return if (cnt > 0) sum / cnt else 0f
     }
 
-    /**
-     * Single-pass spatial grid detector:
-     * - Enemies: vivid red/crimson glowing cores + deep black spiky silhouettes (ignores bright white spells!)
-     * - Mana Orbs: bright blue, gold/yellow, magenta/pink, and emerald green glowing dots
-     */
+    private data class ScanResult(
+        val enemies: List<DetectedCluster>,
+        val bullets: List<DetectedCluster>,
+        val orbs: List<DetectedCluster>
+    )
+
     private fun scanPlayfield(
         pixels: IntArray,
         w: Int,
         h: Int,
         px: Float,
         py: Float
-    ): Pair<List<DetectedCluster>, List<DetectedCluster>> {
+    ): ScanResult {
         val topCut = (h * config.hudTopMaskRatio).toInt()
         val bottomCut = (h * (1f - config.hudBottomMaskRatio)).toInt()
         val playerMaskR = min(w, h) * config.playerMaskRadiusRatio
         val playerMaskR2 = playerMaskR * playerMaskR
 
-        val gridCols = 20
+        val gridCols = 18
         val gridRows = max(24, (gridCols * h) / max(1, w))
         val cellCount = gridCols * gridRows
 
-        val enemyHits = IntArray(cellCount)
-        val enemyRedHits = IntArray(cellCount)
+        val redHits = IntArray(cellCount)
+        val darkHits = IntArray(cellCount)
         val enemySumX = FloatArray(cellCount)
         val enemySumY = FloatArray(cellCount)
 
+        val bulletHits = IntArray(cellCount)
+        val bulletSumX = FloatArray(cellCount)
+        val bulletSumY = FloatArray(cellCount)
+
         val orbHits = IntArray(cellCount)
         val orbWeightSum = FloatArray(cellCount)
+        val orbHealHits = IntArray(cellCount)
         val orbSumX = FloatArray(cellCount)
         val orbSumY = FloatArray(cellCount)
 
         val step = 2
         val invW = gridCols.toFloat() / w.toFloat()
         val invH = gridRows.toFloat() / h.toFloat()
+
+        var totalSampled = 0
+        var totalVeryDark = 0
 
         for (y in topCut until bottomCut step step) {
             val dy = y - py
@@ -300,6 +362,7 @@ class VisionEngine(private var config: BotConfig) {
                 val dx = x - px
                 if (dx * dx + dy2 <= playerMaskR2) continue
 
+                totalSampled++
                 val c = pixels[rowOffset + x]
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
@@ -312,81 +375,164 @@ class VisionEngine(private var config: BotConfig) {
                 val gx = min(gridCols - 1, (x * invW).toInt())
                 val idx = gridRowOffset + gx
 
-                // 1. Check Mana Orbs (vivid cyan/blue, gold/yellow, green rune)
-                if (maxC >= 145 && delta >= 70) {
-                    // Blue / Cyan mana orb (strong B, lower R)
-                    if (b >= 175 && b - r >= 65 && g >= 110) {
+                // 1. Check Enemy Bullets / Lasers (blazing white core with crimson-red edge within 4px!)
+                if (r >= 230 && g >= 210 && b >= 210) {
+                    if (hasCrimsonNeighbor(pixels, w, h, x, y)) {
+                        bulletHits[idx]++
+                        bulletSumX[idx] += x.toFloat()
+                        bulletSumY[idx] += y.toFloat()
+                        continue
+                    }
+                }
+
+                // 2. Check Mana Orbs & Runes (Blue, Gold/Orange, Pink/Magenta, Green Healing)
+                if (maxC >= 150 && delta >= 65) {
+                    // Blue / Cyan mana orb
+                    if (b >= 180 && b - r >= 65 && g >= 115) {
                         orbHits[idx]++
-                        orbWeightSum[idx] += 1.0f
+                        orbWeightSum[idx] += 1.2f
                         orbSumX[idx] += x.toFloat()
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    // Gold / Yellow mana orb or chest (high R & G, low B)
-                    if (r >= 190 && g >= 145 && b <= 95 && r - b >= 110) {
+                    // Gold / Orange mana orb or chest
+                    if (r >= 195 && g >= 135 && b <= 95 && r - b >= 110) {
                         orbHits[idx]++
+                        orbWeightSum[idx] += 2.2f
+                        orbSumX[idx] += x.toFloat()
+                        orbSumY[idx] += y.toFloat()
+                        continue
+                    }
+                    // Bright Pink / Magenta high-value mana orb
+                    if (r >= 195 && b >= 190 && g <= 145 && min(r, b) - g >= 58) {
+                        orbHits[idx]++
+                        orbWeightSum[idx] += 1.7f
+                        orbSumX[idx] += x.toFloat()
+                        orbSumY[idx] += y.toFloat()
+                        continue
+                    }
+                    // Emerald Green healing/mana rune
+                    if (g >= 175 && g - r >= 55 && g - b >= 55) {
+                        orbHits[idx]++
+                        orbHealHits[idx]++
                         orbWeightSum[idx] += 1.8f
                         orbSumX[idx] += x.toFloat()
                         orbSumY[idx] += y.toFloat()
                         continue
                     }
-                    // Green rune / orb (high G, lower R & B)
-                    if (g >= 170 && g - r >= 55 && g - b >= 55) {
-                        orbHits[idx]++
-                        orbWeightSum[idx] += 1.4f
-                        orbSumX[idx] += x.toFloat()
-                        orbSumY[idx] += y.toFloat()
-                        continue
-                    }
                 }
 
-                // 2. Check Magic Survival Enemies:
-                // (a) Vivid Red / Crimson enemy core (high R, much lower G & B)
-                val isRedCore = r >= 135 && r - g >= 68 && r - b >= 68 && g <= 95 && b <= 100
-                if (isRedCore) {
-                    enemyHits[idx] += 2
-                    enemyRedHits[idx]++
+                // 3. Check Vivid Red / Crimson enemy core or expanding red warning ring
+                if (r >= 150 && r - g >= 75 && r - b >= 75 && g <= 95 && b <= 105) {
+                    redHits[idx]++
                     enemySumX[idx] += x.toFloat()
                     enemySumY[idx] += y.toFloat()
                     continue
                 }
 
-                // (b) Deep black spiky enemy silhouette (strictly very dark, never bright Magic Circle lines)
-                if (maxC <= 26 && delta <= 16) {
-                    enemyHits[idx]++
+                // 4. Jet-black enemy body silhouette (only validated if red core is nearby!)
+                if (maxC <= 18 && delta <= 12) {
+                    totalVeryDark++
+                    darkHits[idx]++
                     enemySumX[idx] += x.toFloat()
                     enemySumY[idx] += y.toFloat()
                 }
             }
         }
 
+        // Guard against full-black transition/loading frames (prevents E:716!)
+        if (totalSampled > 0 && (totalVeryDark.toFloat() / totalSampled.toFloat()) > 0.55f) {
+            return ScanResult(emptyList(), emptyList(), emptyList())
+        }
+
         val enemies = ArrayList<DetectedCluster>(32)
+        val bullets = ArrayList<DetectedCluster>(24)
         val orbs = ArrayList<DetectedCluster>(32)
 
-        for (i in 0 until cellCount) {
-            val eCnt = enemyHits[i]
-            val redCnt = enemyRedHits[i]
-            // Require either vivid red enemy cores OR dense dark enemy body
-            if (redCnt >= 2 || eCnt >= 14) {
-                val denom = max(1, eCnt - redCnt)
-                val cx = enemySumX[i] / denom
-                val cy = enemySumY[i] / denom
-                val dist = hypot(cx - px, cy - py)
-                val weight = max(1f, sqrt(eCnt / 6f) + redCnt * 0.35f)
-                enemies.add(DetectedCluster(cx, cy, dist, weight, eCnt))
-            }
+        for (gy in 0 until gridRows) {
+            val rowOff = gy * gridCols
+            for (gx in 0 until gridCols) {
+                val i = rowOff + gx
 
-            val oCnt = orbHits[i]
-            if (oCnt in 2..45) {
-                val cx = orbSumX[i] / oCnt
-                val cy = orbSumY[i] / oCnt
-                val dist = hypot(cx - px, cy - py)
-                val avgWeight = orbWeightSum[i] / oCnt
-                orbs.add(DetectedCluster(cx, cy, dist, avgWeight, oCnt))
+                // Bullets / Lasers (highest urgency!)
+                val bCnt = bulletHits[i]
+                if (bCnt >= 2) {
+                    val cx = bulletSumX[i] / bCnt
+                    val cy = bulletSumY[i] / bCnt
+                    val dist = hypot(cx - px, cy - py)
+                    val wgt = max(2.2f, sqrt(bCnt.toFloat()) * 1.4f)
+                    bullets.add(DetectedCluster(cx, cy, dist, wgt, bCnt))
+                }
+
+                // Enemies: MUST have red core in this cell or immediate neighbor (eliminates dark floor false positives!)
+                val rCnt = redHits[i]
+                val dCnt = darkHits[i]
+                val hasNearbyRed = rCnt >= 2 || (dCnt >= 18 && hasNeighborRed(redHits, gridCols, gridRows, gx, gy))
+                if (hasNearbyRed) {
+                    val totalCnt = rCnt + dCnt
+                    if (totalCnt > 0) {
+                        val cx = enemySumX[i] / totalCnt
+                        val cy = enemySumY[i] / totalCnt
+                        val dist = hypot(cx - px, cy - py)
+                        // Thin bright red lines with zero dark body near player are warning rings -> treat as bullet/hazard!
+                        if (rCnt >= 5 && dCnt <= 2 && dist < min(w, h) * 0.45f) {
+                            bullets.add(DetectedCluster(cx, cy, dist, 2.0f, rCnt))
+                        } else {
+                            val wgt = max(1f, sqrt(totalCnt / 5f) + rCnt * 0.35f)
+                            enemies.add(DetectedCluster(cx, cy, dist, wgt, totalCnt))
+                        }
+                    }
+                }
+
+                // Mana Orbs (reject giant spell flashes > 38 hits in one cell)
+                val oCnt = orbHits[i]
+                if (oCnt in 2..38) {
+                    val cx = orbSumX[i] / oCnt
+                    val cy = orbSumY[i] / oCnt
+                    val dist = hypot(cx - px, cy - py)
+                    val avgWeight = orbWeightSum[i] / oCnt
+                    orbs.add(DetectedCluster(cx, cy, dist, avgWeight, oCnt, isHealing = orbHealHits[i] >= 2))
+                }
             }
         }
 
-        return enemies to orbs
+        return ScanResult(enemies, bullets, orbs)
+    }
+
+    private fun hasCrimsonNeighbor(pixels: IntArray, w: Int, h: Int, x: Int, y: Int): Boolean {
+        val offsets = intArrayOf(-4, 4, -2, 2)
+        for (d in offsets) {
+            val nx = x + d
+            if (nx in 0 until w) {
+                val c = pixels[y * w + nx]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                if (r >= 175 && r - g >= 85 && r - b >= 85) return true
+            }
+            val ny = y + d
+            if (ny in 0 until h) {
+                val c = pixels[ny * w + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                if (r >= 175 && r - g >= 85 && r - b >= 85) return true
+            }
+        }
+        return false
+    }
+
+    private fun hasNeighborRed(redHits: IntArray, cols: Int, rows: Int, gx: Int, gy: Int): Boolean {
+        for (dy in -1..1) {
+            val ny = gy + dy
+            if (ny !in 0 until rows) continue
+            val rOff = ny * cols
+            for (dx in -1..1) {
+                val nx = gx + dx
+                if (nx in 0 until cols && redHits[rOff + nx] >= 2) return true
+            }
+        }
+        return false
     }
 
     private fun luma(color: Int): Float {

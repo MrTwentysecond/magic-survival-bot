@@ -28,6 +28,7 @@ import com.mrtwentysecond.magicsurvivalbot.R
 import com.mrtwentysecond.magicsurvivalbot.config.BotConfig
 import com.mrtwentysecond.magicsurvivalbot.config.NormRect
 import com.mrtwentysecond.magicsurvivalbot.core.GameState
+import com.mrtwentysecond.magicsurvivalbot.core.HeroStatAdvisor
 import com.mrtwentysecond.magicsurvivalbot.core.Navigator
 import com.mrtwentysecond.magicsurvivalbot.core.UltimatePlanner
 import com.mrtwentysecond.magicsurvivalbot.core.UpgradeSelector
@@ -59,6 +60,7 @@ class BotForegroundService : Service() {
     private lateinit var vision: VisionEngine
     private lateinit var navigator: Navigator
     private lateinit var planner: UltimatePlanner
+    private lateinit var advisor: HeroStatAdvisor
     private lateinit var selector: UpgradeSelector
 
     private var screenW = 1080
@@ -70,6 +72,7 @@ class BotForegroundService : Service() {
     private var botRunning = false
     private var frameCount = 0
     private var upgradesPicked = 0
+    private var lastValidBitmap: Bitmap? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -144,8 +147,8 @@ class BotForegroundService : Service() {
         )
 
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MS AutoBot Aktif (100% Offline)")
-            .setContentText("Ketuk ■ pada tombol melayang atau tombol Hentikan untuk berhenti.")
+            .setContentTitle("MS AutoBot v1.1 Aktif (100% Offline)")
+            .setContentText("Ketuk ■ pada tombol melayang atau Hentikan untuk berhenti.")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(openIntent)
@@ -168,6 +171,7 @@ class BotForegroundService : Service() {
         BotAccessibilityService.targetGamePackage = config.targetPackage
         vision = VisionEngine(config)
         navigator = Navigator(config)
+        advisor = HeroStatAdvisor()
         planner = UltimatePlanner(
             enabled = config.ultimateEnabled,
             configuredSubject = config.subject,
@@ -175,7 +179,7 @@ class BotForegroundService : Service() {
             preferredUltimate = config.preferredUltimate,
             autoPrioritizeOvermindDem = config.autoPrioritizeOvermindDem
         )
-        selector = UpgradeSelector(config, planner)
+        selector = UpgradeSelector(config, planner, advisor)
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = DisplayMetrics()
@@ -201,7 +205,7 @@ class BotForegroundService : Service() {
             preferredUltimate = config.preferredUltimate,
             autoPrioritizeOvermindDem = config.autoPrioritizeOvermindDem
         )
-        selector.update(config, planner)
+        selector.update(config, planner, advisor)
         overlay?.updateStatus(if (botRunning) "AKTIF" else "JEDA", ultimateTag(), botRunning)
     }
 
@@ -213,14 +217,13 @@ class BotForegroundService : Service() {
         captureThread = HandlerThread("MSBotCapture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
 
-        // Required on Android 14+ BEFORE createVirtualDisplay!
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stopEverything()
             }
         }, captureHandler)
 
-        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
         imageReader = reader
 
         virtualDisplay = mp.createVirtualDisplay(
@@ -267,7 +270,7 @@ class BotForegroundService : Service() {
 
     private fun ultimateTag(): String {
         val u = planner.activeDetection.targetUltimate
-        return if (u != null) "Ult: ${u.name}" else "Mode: ${config.movementMode}"
+        return if (u != null) "Ult: ${u.name}" else "Strategi: ${config.upgradeStrategy}"
     }
 
     private fun captureLatestBitmap(): Bitmap? {
@@ -276,7 +279,9 @@ class BotForegroundService : Service() {
             reader.acquireLatestImage()
         } catch (_: Exception) {
             null
-        } ?: return null
+        } ?: return lastValidBitmap?.let {
+            if (!it.isRecycled) it.copy(Bitmap.Config.ARGB_8888, false) else null
+        }
 
         return try {
             val plane = image.planes[0]
@@ -290,13 +295,16 @@ class BotForegroundService : Service() {
                 Bitmap.Config.ARGB_8888
             )
             rawBmp.copyPixelsFromBuffer(buffer)
-            if (rawBmp.width != capW) {
+            val clean = if (rawBmp.width != capW) {
                 val cropped = Bitmap.createBitmap(rawBmp, 0, 0, capW, capH)
                 rawBmp.recycle()
                 cropped
             } else {
                 rawBmp
             }
+            lastValidBitmap?.recycle()
+            lastValidBitmap = clean.copy(Bitmap.Config.ARGB_8888, false)
+            clean
         } catch (_: Exception) {
             null
         } finally {
@@ -317,7 +325,6 @@ class BotForegroundService : Service() {
                     continue
                 }
 
-                // Foreground guard: immediately release joystick if outside Magic Survival!
                 val fg = BotAccessibilityService.currentForegroundPackage
                 if (config.pauseOutsideGame && fg.isNotBlank() && fg != config.targetPackage) {
                     acc.releaseJoystick()
@@ -334,6 +341,8 @@ class BotForegroundService : Service() {
 
                 try {
                     processFrame(bmp, acc)
+                } catch (_: Exception) {
+                    // Never let an unexpected frame error crash or freeze the bot loop
                 } finally {
                     bmp.recycle()
                 }
@@ -348,34 +357,67 @@ class BotForegroundService : Service() {
     private suspend fun processFrame(bmp: Bitmap, acc: BotAccessibilityService) {
         frameCount++
 
+        // Fast non-blocking OCR check only every 22 frames (~2s) with strict 550ms timeout!
         var bannerText = ""
         var gameOverText = ""
-        if (frameCount % 10 == 1) {
-            bannerText = selector.readRegionText(bmp, NormRect(0.12f, 0.08f, 0.88f, 0.22f))
-            gameOverText = selector.readRegionText(bmp, NormRect(0.15f, 0.15f, 0.85f, 0.36f))
+        if (frameCount % 22 == 1) {
+            bannerText = selector.readRegionText(bmp, NormRect(0.12f, 0.07f, 0.88f, 0.21f), timeoutMs = 550L)
+            if (bannerText.isNotBlank()) {
+                gameOverText = selector.readRegionText(bmp, NormRect(0.14f, 0.14f, 0.86f, 0.36f), timeoutMs = 550L)
+            }
         }
 
         val analysis = vision.analyze(bmp, bannerText, gameOverText)
 
         when (analysis.state) {
             GameState.PLAYING -> {
-                val decision = navigator.computeSteering(analysis)
+                advisor.updateLiveTelemetry(
+                    hpRatio = analysis.heroHpRatio,
+                    enemyCount = analysis.enemies.size,
+                    bulletCount = analysis.bullets.size
+                )
+                val tactical = advisor.evaluateNeeds(
+                    strategy = config.upgradeStrategy,
+                    prioritizeCdrCritDmg = config.prioritizeCdrCritDmg,
+                    adaptiveEnabled = config.adaptiveHeroStats
+                )
+                val lowHp = advisor.stats.hpRatio < 0.52f
+                val decision = navigator.computeSteering(
+                    analysis = analysis,
+                    safetyRadiusMultiplier = tactical.safetyRadiusMultiplier,
+                    lowHpMode = lowHp
+                )
                 acc.steerJoystick(
                     angleRad = decision.angleRad,
                     config = config,
                     screenW = screenW,
                     screenH = screenH,
-                    durationMs = max(90L, config.loopIntervalMs + 30L)
+                    durationMs = max(95L, config.loopIntervalMs + 30L)
                 )
-                if (frameCount % 6 == 0) {
-                    val ult = planner.activeDetection.targetUltimate?.name
-                    val sub = if (ult != null) {
-                        "E:${analysis.enemies.size} O:${analysis.orbs.size} • $ult"
-                    } else {
-                        "E:${analysis.enemies.size} O:${analysis.orbs.size} • Up:$upgradesPicked"
+                if (frameCount % 4 == 0) {
+                    val hpPct = (advisor.stats.hpRatio * 100f).roundToInt()
+                    val title = when {
+                        decision.bulletDanger -> "ELAK PELURU!"
+                        decision.inDanger -> "HINDAR!"
+                        decision.sweepingOrbs -> "AMBIL ORB"
+                        else -> "AKTIF"
                     }
-                    overlay?.updateStatus(if (decision.inDanger) "HINDAR!" else "AKTIF", sub, true)
+                    val sub = "HP:${hpPct}% E:${analysis.enemies.size} B:${analysis.bullets.size} O:${analysis.orbs.size}"
+                    overlay?.updateStatus(title, sub, true)
                 }
+            }
+
+            GameState.PAUSE_STATS -> {
+                // Read Hero stats from Pause / Status screen so HeroStatAdvisor adapts!
+                acc.releaseJoystick()
+                val fullStatsText = selector.readRegionText(bmp, NormRect(0.05f, 0.12f, 0.95f, 0.82f), timeoutMs = 950L)
+                advisor.updateFromStatsOcr(fullStatsText)
+                if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
+                    planner.updateFromScreenText(fullStatsText)
+                }
+                val t = advisor.evaluateNeeds(config.upgradeStrategy, config.prioritizeCdrCritDmg, config.adaptiveHeroStats)
+                overlay?.updateStatus("STATS DIBACA", "Fokus: ${t.reasonTag}", false)
+                delay(650L)
             }
 
             GameState.LEVEL_UP, GameState.CHEST_OR_ARTIFACT -> {
@@ -399,15 +441,15 @@ class BotForegroundService : Service() {
 
                     try {
                         val choice = selector.chooseUpgrade(targetBmp, analysis.state)
-                        overlay?.updateStatus("UPGRADE", choice.reason, true)
+                        overlay?.updateStatus("PILIH #${choice.cardIndex + 1}", choice.reason, true)
                         acc.tapNorm(choice.tapX, choice.tapY, screenW, screenH)
                         upgradesPicked++
 
                         if (analysis.state == GameState.CHEST_OR_ARTIFACT) {
-                            delay(360L)
+                            delay(380L)
                             acc.tapNorm(config.chestConfirmButtonX, config.chestConfirmButtonY, screenW, screenH)
                         }
-                        delay(520L)
+                        delay(580L)
                     } finally {
                         extraBmp?.recycle()
                     }
@@ -434,7 +476,7 @@ class BotForegroundService : Service() {
             GameState.MAIN_MENU -> {
                 acc.releaseJoystick()
                 if (config.ultimateEnabled && config.autoDetectUltimateFromScreen) {
-                    val menuText = selector.readRegionText(bmp, NormRect(0.06f, 0.10f, 0.94f, 0.78f))
+                    val menuText = selector.readRegionText(bmp, NormRect(0.06f, 0.10f, 0.94f, 0.78f), timeoutMs = 800L)
                     if (menuText.isNotBlank()) {
                         planner.updateFromScreenText(menuText)
                     }
@@ -454,6 +496,8 @@ class BotForegroundService : Service() {
         botLoopJob?.cancel()
         BotAccessibilityService.instance?.releaseJoystick()
         overlay?.hide()
+        lastValidBitmap?.recycle()
+        lastValidBitmap = null
         try {
             virtualDisplay?.release()
         } catch (_: Exception) {
